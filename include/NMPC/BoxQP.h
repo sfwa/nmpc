@@ -73,10 +73,29 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
   if (finished) {
     *finished = false;
   }
-  d = d.cwiseMax(lower).cwiseMin(upper);
-  Vector<T, M> gradient = g + H * d;
-  /* The size of the terms that make each gradient, against which it is
-     compared. */
+  if (!H.allFinite() || !g.allFinite()) {
+    return -1;
+  }
+  for (int i = 0; i < M; i++) {
+    if (std::isnan(lower(i)) || std::isnan(upper(i))) {
+      return -1;
+    }
+    if (!std::isfinite(d(i))) {
+      d(i) = T(0);
+    }
+    if (d(i) < lower(i)) {
+      d(i) = lower(i);
+    }
+    if (d(i) > upper(i)) {
+      d(i) = upper(i);
+    }
+    if (!std::isfinite(d(i))) {
+      return -1;
+    }
+  }
+  Vector<T, M> gradient(g + H * d);
+  /* The size of the terms that make each gradient, against which a held
+     variable's inward pull is compared. */
   Vector<T, M> size;
   auto measure = [&]() {
     for (int i = 0; i < M; i++) {
@@ -110,9 +129,16 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
     factor.compute(masked);
     factored_for = held;
     factored = true;
-    return factor.info() == Eigen::Success;
+    return factor.info() == Eigen::Success && factor.matrixLLT().allFinite();
   };
 
+  /*
+  Variables whose release at the current iterate produced a Newton target on or
+  past the same bound (which happens only from coupled rounding noise in the
+  free variables) are not released again until d moves, preventing cycling.
+  */
+  Eigen::Array<bool, M, 1> blocked = Eigen::Array<bool, M, 1>::Constant(false);
+  int last_released = -1;
   bool at_minimiser = false;
   for (int pass = 0; pass < max_passes; pass++) {
     if ((!factored || (held != factored_for).any()) && !refactor()) {
@@ -121,7 +147,7 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
     if (!at_minimiser) {
       at_minimiser = true;
       for (int i = 0; i < M; i++) {
-        if (!held(i) && std::abs(gradient(i)) > size(i)) {
+        if (!held(i) && gradient(i) != T(0)) {
           at_minimiser = false;
           break;
         }
@@ -133,7 +159,7 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
       int release = -1;
       T strongest = T(0);
       for (int i = 0; i < M; i++) {
-        if (!held(i) || !(upper(i) > lower(i))) {
+        if (!held(i) || blocked(i) || !(upper(i) > lower(i))) {
           continue;
         }
         const T inward = d(i) <= lower(i) ? -gradient(i) : gradient(i);
@@ -149,6 +175,7 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
         return pass + 1;
       }
       held(release) = false;
+      last_released = release;
       at_minimiser = false;
       continue;
     }
@@ -161,14 +188,28 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
         fixed(i) = T(0);
       }
     }
-    Vector<T, M> rhs = -(g + H * fixed);
+    Vector<T, M> rhs(-(g + H * fixed));
     for (int i = 0; i < M; i++) {
       if (held(i)) {
         rhs(i) = T(0);
       }
     }
-    const Vector<T, M> target = factor.solve(rhs);
-    Vector<T, M> search = target - d;
+    const Vector<T, M> target(factor.solve(rhs));
+    if (!target.allFinite()) {
+      return -1;
+    }
+    if (last_released >= 0 &&
+        ((d(last_released) <= lower(last_released) &&
+          target(last_released) <= lower(last_released)) ||
+         (d(last_released) >= upper(last_released) &&
+          target(last_released) >= upper(last_released)))) {
+      held(last_released) = true;
+      blocked(last_released) = true;
+      last_released = -1;
+      at_minimiser = true;
+      continue;
+    }
+    Vector<T, M> search(target - d);
     for (int i = 0; i < M; i++) {
       if (held(i)) {
         search(i) = T(0);
@@ -191,6 +232,9 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
       const bool above = target(i) > upper(i);
       if (above || target(i) < lower(i)) {
         const T reach = ((above ? upper(i) : lower(i)) - d(i)) / search(i);
+        if (std::isnan(reach)) {
+          return -1;
+        }
         if (limit < 0 || reach < nearest) {
           nearest = reach;
           limit = i;
@@ -209,11 +253,20 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
           d(i) = target(i);
         }
       }
+      blocked.setConstant(false);
+      last_released = -1;
       at_minimiser = true;
     } else {
-      if (nearest < T(1)) {
-        d = (d + nearest * search).cwiseMax(lower).cwiseMin(upper);
-      } else {
+      if (nearest > T(0) && nearest < T(1)) {
+        for (int i = 0; i < M; i++) {
+          if (!held(i)) {
+            const T next = d(i) + nearest * search(i);
+            d(i) = next > upper(i) ? upper(i)
+                                   : (next < lower(i) ? lower(i) : next);
+          }
+        }
+        blocked.setConstant(false);
+      } else if (nearest >= T(1)) {
         /* The bound is reached at the whole step to rounding: take the target,
            as above, within the bounds. */
         for (int i = 0; i < M; i++) {
@@ -223,15 +276,19 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
                        : (target(i) < lower(i) ? lower(i) : target(i));
           }
         }
+        blocked.setConstant(false);
       }
       d(limit) = target(limit) > upper(limit) ? upper(limit) : lower(limit);
       held(limit) = true;
+      last_released = -1;
       at_minimiser = false;
     }
     gradient = g + H * d;
     measure();
   }
-  return refactor() ? max_passes : -1;
+  return (!factored || (held != factored_for).any())
+             ? (refactor() ? max_passes : -1)
+             : max_passes;
 }
 
 }  // namespace NMPC

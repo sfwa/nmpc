@@ -854,3 +854,283 @@ TYPED_TEST(SolverTest, AFailedBackwardPassLeavesTheGains) {
     EXPECT_NE(workspace.gain[k], before.K[k]) << k;
   }
 }
+
+namespace {
+
+template <class T>
+struct Singular_Problem {
+  using Scalar = T;
+  enum { NX = 1, NU = 1, NR = 1, NT = 1, Stages = 2 };
+  using State = Eigen::Matrix<T, 1, 1>;
+  using Control = Eigen::Matrix<T, 1, 1>;
+  static State retract(const State& x, const State& d) { return x + d; }
+  static State difference(const State& x, const State& y) { return x - y; }
+  State step(int, const State& x, const Control&) const { return x; }
+  template <class A, class B>
+  void step_jacobian(int, const State&, const Control&, A& a, B& b) const {
+    a(0, 0) = T(1);
+    b(0, 0) = T(0);
+  }
+  template <class R>
+  void stage_residual(int, const State& x, const Control&, R& r) const {
+    r(0) = x(0);
+  }
+  template <class JX, class JU>
+  void residual_jacobians(int, const State&, const Control&, JX& jx,
+                          JU& ju) const {
+    jx(0, 0) = T(1);
+    ju(0, 0) = T(0);
+  }
+  template <class R>
+  void terminal_residual(const State& x, R& r) const {
+    r(0) = x(0);
+  }
+  template <class JX>
+  void terminal_jacobian(const State&, JX& jx) const {
+    jx(0, 0) = T(1);
+  }
+  void control_bounds(int, Control& lo, Control& hi) const {
+    lo(0) = T(-1);
+    hi(0) = T(1);
+  }
+};
+
+template <class T>
+struct ZeroCost_Problem {
+  using Scalar = T;
+  enum { NX = 2, NU = 1, NR = 3, NT = 2, Stages = 30 };
+  using State = Eigen::Matrix<T, 2, 1>;
+  using Control = Eigen::Matrix<T, 1, 1>;
+  T offset = T(0);
+  static State retract(const State& x, const State& d) { return x + d; }
+  static State difference(const State& x, const State& y) { return x - y; }
+  State step(int, const State& x, const Control& u) const {
+    const T dt = T(0.05);
+    return State(x(0) + dt * x(1) + T(0.5) * dt * dt * u(0),
+                 x(1) + dt * (u(0) - T(2) * std::sin(x(0))));
+  }
+  template <class A, class B>
+  void step_jacobian(int, const State& x, const Control&, A& a, B& b) const {
+    const T dt = T(0.05);
+    a << T(1), dt, -T(2) * dt * std::cos(x(0)), T(1);
+    b << T(0.5) * dt * dt, dt;
+  }
+  template <class R>
+  void stage_residual(int, const State& x, const Control& u, R& r) const {
+    r << T(10) * (x(0) - T(10)), T(2) * x(1), T(0.5) * u(0);
+  }
+  template <class JX, class JU>
+  void residual_jacobians(int, const State&, const Control&, JX& jx,
+                          JU& ju) const {
+    jx << T(10), T(0), T(0), T(2), T(0), T(0);
+    ju << T(0), T(0), T(0.5);
+  }
+  template <class R>
+  void terminal_residual(const State& x, R& r) const {
+    r << T(10) * (x(0) - T(10)), T(2) * x(1);
+  }
+  template <class JX>
+  void terminal_jacobian(const State&, JX& jx) const {
+    jx << T(10), T(0), T(0), T(2);
+  }
+  T linear_cost(int, const State& x, const Control&) const {
+    return -offset * x(0);
+  }
+  void linear_cost_gradient(int, const State&, const Control&, State& gx,
+                            Control& gu) const {
+    gx << -offset, T(0);
+    gu << T(0);
+  }
+  void control_bounds(int, Control& lo, Control& hi) const {
+    lo(0) = T(-20);
+    hi(0) = T(20);
+  }
+};
+
+template <class T>
+struct IllCondControl_Problem {
+  using Scalar = T;
+  enum { NX = 1, NU = 2, NR = 2, NT = 1, Stages = 1 };
+  using State = Eigen::Matrix<T, 1, 1>;
+  using Control = Eigen::Matrix<T, 2, 1>;
+  static State retract(const State& x, const State& d) { return x + d; }
+  static State difference(const State& x, const State& y) { return x - y; }
+  State step(int, const State& x, const Control&) const { return x; }
+  template <class A, class B>
+  void step_jacobian(int, const State&, const Control&, A& a, B& b) const {
+    a(0, 0) = T(1);
+    b.setZero();
+  }
+  template <class R>
+  void stage_residual(int, const State& x, const Control& u, R& r) const {
+    const T s = std::is_same<T, float>::value ? T(1e-3) : T(1e-7);
+    r(0) = x(0) + u(0) + u(1);
+    r(1) = s * u(1);
+  }
+  template <class JX, class JU>
+  void residual_jacobians(int, const State&, const Control&, JX& jx,
+                          JU& ju) const {
+    const T s = std::is_same<T, float>::value ? T(1e-3) : T(1e-7);
+    jx << T(1), T(0);
+    ju << T(1), T(1), T(0), s;
+  }
+  template <class R>
+  void terminal_residual(const State& x, R& r) const {
+    r(0) = T(10) * x(0);
+  }
+  template <class JX>
+  void terminal_jacobian(const State&, JX& jx) const {
+    jx(0, 0) = T(10);
+  }
+  void control_bounds(int, Control& lo, Control& hi) const {
+    lo << T(-10), T(-10);
+    hi << T(10), T(10);
+  }
+};
+
+}  // namespace
+
+TYPED_TEST(SolverTest, RegularisationLiftsFromZeroOnRetry) {
+  typedef TypeParam T;
+  typedef Singular_Problem<T> Problem;
+  typedef NMPC::Solver<Problem> Solver;
+  static typename Solver::Workspace workspace;
+  Solver solver(workspace);
+  Problem problem;
+  const typename Problem::State x0 = Problem::State::Constant(T(1));
+  solver.reset(x0, Problem::Control::Zero());
+  NMPC::Options<T> options;
+  options.regularisation_initial = T(0);
+  options.regularisation_min = T(1e-6);
+  options.max_regularisation_retries = 3;
+  const NMPC::Result<T> result = solver.solve(problem, x0, options);
+  EXPECT_EQ(result.status, NMPC::Status::Converged);
+  EXPECT_GE(result.regularisation, options.regularisation_min);
+  EXPECT_EQ(result.backward_passes, 2);
+}
+
+TYPED_TEST(SolverTest, RefusedRetriesKeepTheLowestRegularisationGains) {
+  typedef TypeParam T;
+  typedef Stop_Problem<T> Problem;
+  typedef NMPC::Solver<Problem> Solver;
+  static typename Solver::Workspace workspace;
+  Solver solver(workspace);
+  Problem problem;
+  const typename Problem::State x0(T(0.05), T(0));
+
+  NMPC::Options<T> baseline_options;
+  solver.reset(x0, Problem::Control::Zero());
+  ASSERT_TRUE(solver.solve(problem, x0, baseline_options).usable());
+  const typename Solver::Gain expected_K0 = solver.policy().K[0];
+
+  NMPC::Options<T> options;
+  options.accept_ratio = T(1e6);
+  options.max_regularisation_retries = 8;
+  options.precision_floor = T(0);
+  solver.reset(x0, Problem::Control::Zero());
+  const NMPC::Result<T> result = solver.solve(problem, x0, options);
+  EXPECT_EQ(result.status, NMPC::Status::NoProgress);
+  EXPECT_EQ(result.backward_passes, 9);
+  EXPECT_TRUE(solver.policy().K[0].isApprox(expected_K0, T(1e-5)));
+}
+
+TYPED_TEST(SolverTest, NeverReportsConvergedWithANegativePredictedDecrease) {
+  typedef TypeParam T;
+  typedef IllCondControl_Problem<T> Problem;
+  typedef NMPC::Solver<Problem> Solver;
+  static typename Solver::Workspace workspace;
+  Solver solver(workspace);
+  Problem problem;
+  const typename Problem::State x0 = Problem::State::Constant(T(1));
+  solver.reset(x0, typename Problem::Control(T(-1), T(0)));
+  workspace.step[0] << T(1), T(-1);
+  NMPC::Options<T> options;
+  options.regularisation_initial = T(0);
+  const NMPC::Result<T> result = solver.solve(problem, x0, options);
+  ASSERT_TRUE(result.usable());
+  EXPECT_EQ(result.status, NMPC::Status::Converged);
+  EXPECT_GE(result.predicted_decrease, T(0));
+}
+
+TYPED_TEST(SolverTest, PrecisionFloorHoldsWhenLinearCostCancelsQuadraticCost) {
+  typedef TypeParam T;
+  typedef ZeroCost_Problem<T> Problem;
+  typedef NMPC::Solver<Problem> Solver;
+  static typename Solver::Workspace workspace;
+  Solver solver(workspace);
+  Problem problem;
+  const typename Problem::State x0(T(0), T(0));
+  NMPC::Options<T> options;
+  options.max_iterations = 50;
+  options.max_regularisation_retries = 4;
+
+  /* Find the offset whose total cost cancels close to zero. */
+  T lo = T(0), hi = T(2000);
+  for (int i = 0; i < 30; i++) {
+    const T mid = T(0.5) * (lo + hi);
+    problem.offset = mid;
+    solver.reset(x0, Problem::Control::Zero());
+    if (solver.solve(problem, x0, options).cost_after > T(0)) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  problem.offset = T(0.5) * (lo + hi);
+  solver.reset(x0, Problem::Control::Zero());
+  const NMPC::Result<T> first = solver.solve(problem, x0, options);
+  EXPECT_EQ(first.status, NMPC::Status::Converged);
+  const NMPC::Result<T> second = solver.solve(problem, x0, options);
+  EXPECT_EQ(second.status, NMPC::Status::Converged);
+  EXPECT_EQ(second.backward_passes, 1);
+  EXPECT_EQ(second.line_search_trials, 0);
+}
+
+TYPED_TEST(SolverTest, NonFiniteInitialStateAndControlsAreRejected) {
+  typedef TypeParam T;
+  struct Overwrite_Problem : Stop_Problem<T> {
+    using typename Stop_Problem<T>::State;
+    using typename Stop_Problem<T>::Control;
+    static bool finite(const State& x) { return x.allFinite(); }
+    State step(int, const State& x, const Control& u) const {
+      /* Overwrite velocity so a NaN in x0(1) would vanish if x0 were not
+         checked. */
+      return State(x(0) + this->dt * u(0), u(0));
+    }
+  };
+  typedef NMPC::Solver<Overwrite_Problem> Solver;
+  static typename Solver::Workspace workspace;
+  Solver solver(workspace);
+  Overwrite_Problem problem;
+  const typename Overwrite_Problem::State valid(T(1), T(0));
+  solver.reset(valid, Overwrite_Problem::Control::Zero());
+  ASSERT_TRUE(solver.solve(problem, valid, NMPC::Options<T>()).usable());
+  const typename Solver::Policy before = solver.policy();
+
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  const typename Overwrite_Problem::State bad_x(T(1), nan);
+  const NMPC::Result<T> bad_state =
+      solver.solve(problem, bad_x, NMPC::Options<T>());
+  EXPECT_FALSE(bad_state.usable());
+  EXPECT_EQ(bad_state.status, NMPC::Status::NumericalFailure);
+  EXPECT_EQ(solver.policy().x[0], before.x[0]);
+
+  /* A NaN stored in a command must also fail instead of clamping to a bound. */
+  workspace.plan.u[0](0) = nan;
+  const NMPC::Result<T> bad_u =
+      solver.solve(problem, valid, NMPC::Options<T>());
+  EXPECT_FALSE(bad_u.usable());
+  EXPECT_EQ(bad_u.status, NMPC::Status::NumericalFailure);
+}
+
+TYPED_TEST(SolverTest, PolicyStageIndexHandlesWideTickDifferences) {
+  typedef TypeParam T;
+  typedef Stop_Problem<T> Problem;
+  NMPC::Policy<Problem> plan;
+  plan.origin = std::numeric_limits<long>::min();
+  plan.ticks_per_stage = 10;
+  EXPECT_EQ(plan.stage_index(std::numeric_limits<long>::max()),
+            Problem::Stages - 1);
+  plan.origin = std::numeric_limits<long>::max();
+  EXPECT_EQ(plan.stage_index(std::numeric_limits<long>::min()), 0);
+}

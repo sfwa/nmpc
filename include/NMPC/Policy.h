@@ -61,8 +61,14 @@ struct Policy {
   };
 
   int stage_index(long tick) const {
-    const long elapsed = std::max(0L, tick - origin);
-    return int(std::min(elapsed / std::max(1L, ticks_per_stage), long(N - 1)));
+    if (tick <= origin) {
+      return 0;
+    }
+    const unsigned long elapsed =
+        static_cast<unsigned long>(tick) - static_cast<unsigned long>(origin);
+    const unsigned long stride =
+        static_cast<unsigned long>(std::max(1L, ticks_per_stage));
+    return int(std::min(elapsed / stride, static_cast<unsigned long>(N - 1)));
   }
 
   Stage at(long tick) const {

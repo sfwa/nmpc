@@ -8,6 +8,7 @@ the repository.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 
 #include "NMPC/Types.h"
 
@@ -28,9 +29,12 @@ template <class T>
 struct Butterworth2 {
   T b0 = T(1), b1 = T(0), b2 = T(0), a1 = T(0), a2 = T(0);
   T x1 = T(0), x2 = T(0), y1 = T(0), y2 = T(0);
+  /* Sub-ULP rounding carries for y1 and y2 in the compensated delta update. */
+  T c1 = T(0), c2 = T(0);
 
   /* Cutoff and sample rate in Hz. Clears the history. */
   void design(T cutoff, T rate) {
+    NMPC_ASSERT(cutoff > T(0) && rate > T(0) && cutoff < T(0.5) * rate);
     const T pi_ = T(3.14159265358979323846);
     const T k = std::tan(pi_ * cutoff / rate), q = T(1) / std::sqrt(T(2)),
             n = T(1) / (T(1) + k / q + k * k);
@@ -42,22 +46,47 @@ struct Butterworth2 {
     reset();
   }
 
-  void reset() { x1 = x2 = y1 = y2 = T(0); }
+  void reset() { x1 = x2 = y1 = y2 = c1 = c2 = T(0); }
 
   T operator()(T x) {
-    const T y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    /*
+    Compensated delta form of the bilinear Butterworth recurrence: using
+    b0 + b1 + b2 == 1 + a1 + a2 and carrying the sub-ULP rounding residual of
+    y1, y2 avoids both coefficient cancellation and deadband stalling in single
+    precision at low cutoff-to-rate ratios, while keeping the same coefficients
+    and history fields.
+    */
+    const T delta = a2 * ((y1 - y2) + (c1 - c2)) +
+                    (b0 * (x - y1) + b1 * (x1 - y1) + b2 * (x2 - y1)) -
+                    (b0 + b1 + b2) * c1;
+    const T step = c1 + delta;
+    const T y = y1 + step;
+    const T c =
+        std::abs(y1) >= std::abs(step) ? (y1 - y) + step : (step - y) + y1;
     x2 = x1;
     x1 = x;
     y2 = y1;
     y1 = y;
+    c2 = c1;
+    c1 = c;
     return y;
   }
 };
 
-/* Each element of u within [lower, upper]. */
+/* Each element of u within [lower, upper], preserving NaN on architectures
+   whose min/max instructions replace NaN with the bound. */
 template <class V>
 V clamp(const V& u, const V& lower, const V& upper) {
-  return u.cwiseMax(lower).cwiseMin(upper);
+  V out(u);
+  for (std::ptrdiff_t i = 0; i < out.size(); i++) {
+    if (out(i) < lower(i)) {
+      out(i) = lower(i);
+    }
+    if (out(i) > upper(i)) {
+      out(i) = upper(i);
+    }
+  }
+  return out;
 }
 
 /* Whether any element of u is at or beyond its bound. */
@@ -86,6 +115,8 @@ of the bounds and the actuator state that the solver sees.
 */
 template <class T, int NY, int NA>
 struct Incremental {
+  static_assert(NY > 0 && NA > 0,
+                "Incremental needs at least one channel and one actuator");
   Butterworth2<T> filter[NY];
   Vector<T, NY> gain = Vector<T, NY>::Ones();
   Matrix<T, NA, NY> allocation = Matrix<T, NA, NY>::Zero();
@@ -114,7 +145,8 @@ struct Incremental {
     for (int i = 0; i < NY; i++) {
       wanted(i) = gain(i) * filter[i](residual(i));
     }
-    held = (allocation * wanted).cwiseMax(-limit).cwiseMin(limit);
+    held =
+        clamp(Vector<T, NA>(allocation * wanted), Vector<T, NA>(-limit), limit);
     return held;
   }
 };
@@ -155,10 +187,12 @@ struct AttitudeCascade {
       Vector<T, 3>::Zero(); /* the rate error of the last command, rad/s */
   Vector<T, 3> error_previous = Vector<T, 3>::Zero();
   Vector<T, 3> derivative = Vector<T, 3>::Zero();
+  bool primed = false;
 
   /* The tick, s, and the cutoff of the derivative's low-pass, Hz. Clears the
      state. */
   void design(T tick, T derivative_cutoff = T(80)) {
+    NMPC_ASSERT(tick > T(0) && derivative_cutoff >= T(0));
     h = tick;
     derivative_decay =
         std::exp(-tick * T(2) * T(3.14159265358979323846) * derivative_cutoff);
@@ -170,6 +204,7 @@ struct AttitudeCascade {
     error.setZero();
     error_previous.setZero();
     derivative.setZero();
+    primed = false;
   }
 
   /*
@@ -180,14 +215,20 @@ struct AttitudeCascade {
   Vector<T, 3> moment(const Quaternion<T>& q, const Vector<T, 3>& w,
                       const Quaternion<T>& q_plan, const Vector<T, 3>& w_plan,
                       const Vector<T, 3>& inertia) {
+    NMPC_ASSERT(h > T(0));
     const Vector<T, 3> theta = so3_log<T>(q * q_plan.conjugate());
     const Quaternion<T> q_body = q.conjugate();
     const Vector<T, 3> planned(q_body * (q_plan * w_plan));
     const Vector<T, 3> rate_command =
         planned - k_attitude.cwiseProduct(Vector<T, 3>(q_body * theta));
     error = rate_command - w;
-    derivative = derivative_decay * derivative +
-                 (T(1) - derivative_decay) * (error - error_previous) / h;
+    if (!primed && error_previous.isZero() && derivative.isZero()) {
+      derivative.setZero();
+    } else {
+      derivative = derivative_decay * derivative +
+                   (T(1) - derivative_decay) * (error - error_previous) / h;
+    }
+    primed = true;
     error_previous = error;
     return inertia.cwiseProduct(kp.cwiseProduct(error) +
                                 kd.cwiseProduct(derivative)) +
@@ -197,9 +238,9 @@ struct AttitudeCascade {
   /* After the command is formed: the integral moves unless the command was
      clipped. */
   void integrate(bool clipped, const Vector<T, 3>& inertia) {
-    if (!clipped) {
+    if (!clipped && error.allFinite() && inertia.allFinite()) {
       integral += h * inertia.cwiseProduct(ki.cwiseProduct(error));
-      integral = integral.cwiseMax(-integral_limit).cwiseMin(integral_limit);
+      integral = clamp(integral, Vector<T, 3>(-integral_limit), integral_limit);
     }
   }
 };

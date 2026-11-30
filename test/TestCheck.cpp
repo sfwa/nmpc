@@ -1,3 +1,6 @@
+#include <cmath>
+#include <limits>
+
 #include "NMPC/Check.h"
 #include "Problems.h"
 #include "Typed.h"
@@ -58,16 +61,56 @@ TYPED_TEST(CheckTest, AttitudeProblemOnTheManifold) {
   EXPECT_TRUE(step.passed) << "worst " << step.error << " at " << step.row
                            << ", " << step.column;
   /*
-  The attitude residual's Jacobian uses the inverse left Jacobian of SO(3) to
-  second order, whose error grows as the fourth power of the attitude error:
-  about 3e-5 here.
+  The attitude residual's Jacobian uses the exact inverse left Jacobian of
+  SO(3), so it matches central differences to the tight tolerance even at large
+  angles.
   */
-  const T looser = std::is_same<T, float>::value ? T(5e-3) : T(2e-4);
   const NMPC::CheckResult<T> residual =
-      NMPC::check_residual_jacobians(problem, 0, x, u, looser);
+      NMPC::check_residual_jacobians(problem, 0, x, u, tolerance<T>());
   EXPECT_TRUE(residual.passed) << "worst " << residual.error << " at "
                                << residual.row << ", " << residual.column;
-  EXPECT_TRUE(NMPC::check_terminal_jacobian(problem, x, looser).passed);
+  EXPECT_TRUE(NMPC::check_terminal_jacobian(problem, x, tolerance<T>()).passed);
+
+  /* Also at 150 degrees, where a second-order truncation had >5 % error. */
+  const T slew = T(150) * T(3.14159265358979323846) / T(180);
+  x.q = NMPC::so3_exp<T>(V3(V3(T(1), T(-0.5), T(2)).normalized() * slew));
+  const NMPC::CheckResult<T> large_angle =
+      NMPC::check_residual_jacobians(problem, 0, x, u, tolerance<T>());
+  EXPECT_TRUE(large_angle.passed)
+      << "worst " << large_angle.error << " at " << large_angle.row << ", "
+      << large_angle.column;
+  EXPECT_TRUE(NMPC::check_terminal_jacobian(problem, x, tolerance<T>()).passed);
+}
+
+TYPED_TEST(CheckTest, So3LogIsContinuousAcrossSmallAngleThreshold) {
+  typedef TypeParam T;
+  const T n = std::sqrt(T(1e-6)) * T(0.999);
+  const NMPC::Quaternion<T> q(std::sqrt(T(1) - n * n), n, T(0), T(0));
+  const T expected = T(2) * std::asin(n);
+  const T got = NMPC::so3_log<T>(q).x();
+  const T tol = std::is_same<T, float>::value ? T(1e-6) : T(1e-15);
+  EXPECT_NEAR(double(got), double(expected), double(tol));
+}
+
+TYPED_TEST(CheckTest, PreservesNaNErrorsAcrossConsiderAndMerge) {
+  typedef TypeParam T;
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  NMPC::CheckResult<T> r;
+  r.consider(nan, T(1), 2, 3, T(1e-3));
+  r.consider(T(1), T(1), 0, 1, T(1e-3));
+  EXPECT_FALSE(r.passed);
+  EXPECT_TRUE(std::isnan(r.error));
+  EXPECT_EQ(r.row, 2);
+  EXPECT_EQ(r.column, 3);
+
+  NMPC::CheckResult<T> a, b;
+  a.consider(T(1), T(1), 0, 0, T(1e-3));
+  b.consider(nan, T(1), 4, 5, T(1e-3));
+  a.merge(b);
+  EXPECT_FALSE(a.passed);
+  EXPECT_TRUE(std::isnan(a.error));
+  EXPECT_EQ(a.row, 4);
+  EXPECT_EQ(a.column, 5);
 }
 
 namespace {

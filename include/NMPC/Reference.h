@@ -7,6 +7,8 @@ the repository.
 #define NMPC_REFERENCE_H
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 
 #include "NMPC/Types.h"
 
@@ -51,29 +53,37 @@ struct PathTable {
     count = held = rows_in_all;
     first = 0;
     dt = spacing;
+    misses = 0;
   }
 
-  T duration() const { return T(count - 1) * dt; }
+  T duration() const { return count > 1 ? T(count - 1) * dt : T(0); }
 
   /*
   A lookup outside the window is moved to the nearest end of the window, the
   time and not only the rows, so that the reference holds there as it does at
   the ends of the table instead of jumping back and ramping through the last
-  rows again.
+  rows again. A NaN lookup is counted as a miss and held at the window's start.
   */
   Span span(T t) const {
     NMPC_ASSERT(count >= 2 && held >= 2 && first >= 0 && first + held <= count);
-    T f = std::min(std::max(t / dt, T(0)), T(count - 1));
     const T start = T(first), end = T(first + held - 1);
-    if (f < start || f > end) {
+    T f = t / dt;
+    if (std::isnan(f)) {
       misses++;
-      f = std::min(std::max(f, start), end);
+      f = start;
+    } else {
+      f = std::min(std::max(f, T(0)), T(count - 1));
+      if (f < start || f > end) {
+        misses++;
+        f = std::min(std::max(f, start), end);
+      }
     }
-    const int i = std::min(int(f), first + held - 2);
+    const int i = std::max(first, std::min(int(f), first + held - 2));
     const T a = f - T(i);
     const int local = i - first;
-    return Span{Eigen::Map<const Row>(rows + Columns * local),
-                Eigen::Map<const Row>(rows + Columns * (local + 1)), a};
+    return Span{
+        Eigen::Map<const Row>(rows + std::ptrdiff_t(Columns) * local),
+        Eigen::Map<const Row>(rows + std::ptrdiff_t(Columns) * (local + 1)), a};
   }
 };
 

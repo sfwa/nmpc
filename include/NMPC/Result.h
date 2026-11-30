@@ -24,10 +24,11 @@ enum class Status {
      normal outcome. */
   IterationLimit,
   /*
-  No step was accepted within the line search and regularisation budgets. The
-  plan is the rollout of the previous one, with the gains of the last backward
-  pass that completed with a usable prediction, or the previous plan's gains if
-  none did.
+  No further step was accepted within the line search and regularisation
+  budgets. The plan is the last accepted step's (or the rollout of the previous
+  one if none was accepted), with the gains of the lowest-regularisation
+  backward pass of the last iteration that completed with a non-negative
+  prediction, or the previous plan's gains if none did.
   */
   NoProgress,
   /* The rollout from the given state was not finite. The workspace still holds
