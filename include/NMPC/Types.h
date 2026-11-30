@@ -81,7 +81,8 @@ Vector<T, 3> so3_log(const Quaternion<T>& q_in) {
   const T n2 = q.vec().squaredNorm();
   T k;
   if (n2 < T(1e-6)) {
-    k = T(2) / q.w() * (T(1) - n2 / (T(3) * q.w() * q.w()));
+    const T r2 = n2 / (q.w() * q.w());
+    k = T(2) / q.w() * (T(1) - r2 / T(3) + r2 * r2 / T(5));
   } else {
     const T n = std::sqrt(n2);
     k = T(2) * std::atan2(n, q.w()) / n;
@@ -90,14 +91,23 @@ Vector<T, 3> so3_log(const Quaternion<T>& q_in) {
 }
 
 /*
-The inverse of the left Jacobian of SO(3) at phi, to second order:
+The inverse of the left Jacobian of SO(3) at phi:
 d log(exp(delta) * exp(phi)) / d delta at delta = 0. It is what turns a
 change of attitude into a change of an attitude error log(q * conj(r)).
 */
 template <class T>
 Matrix<T, 3, 3> so3_left_jacobian_inverse(const Vector<T, 3>& phi) {
   const Matrix<T, 3, 3> h = hat<T>(phi);
-  return Matrix<T, 3, 3>::Identity() - T(0.5) * h + h * h / T(12);
+  const T angle2 = phi.squaredNorm();
+  T c;
+  if (angle2 < T(1e-4)) {
+    c = T(1) / T(12) + angle2 / T(720);
+  } else {
+    const T angle = std::sqrt(angle2);
+    const T half = T(0.5) * angle;
+    c = (T(1) - half * std::cos(half) / std::sin(half)) / angle2;
+  }
+  return Matrix<T, 3, 3>::Identity() - T(0.5) * h + c * (h * h);
 }
 
 /* Attitude retract and difference with the conventions above. */

@@ -164,6 +164,12 @@ class Solver {
     scale_products();
     for (int k = 0; k < N; k++) {
       problem.control_bounds(k, ws.lower[k], ws.upper[k]);
+      for (int i = 0; i < NU; i++) {
+        if (std::isnan(ws.lower[k](i)) || std::isnan(ws.upper[k](i))) {
+          result.regularisation = options.regularisation_initial;
+          return result;
+        }
+      }
     }
     regularisation = options.regularisation_initial;
 
@@ -175,6 +181,7 @@ class Solver {
       result.regularisation = regularisation;
       return result;
     }
+    T cost_scale = trial_cost_scale;
     accept();
     ws.solved = true;
     result.status = Status::IterationLimit;
@@ -201,6 +208,7 @@ class Solver {
 
       bool accepted = false;
       bool converged = false;
+      int gains_committed_retry = -1;
       /* The predicted decrease of the last pass whose step was refused. */
       T refused = std::numeric_limits<T>::quiet_NaN();
       for (int retry = 0;
@@ -212,32 +220,35 @@ class Solver {
         T dV2 = T(0);
         result.backward_passes++;
         if (!backward(problem, options, dV1, dV2, result.box_iterations)) {
-          regularisation =
-              std::min(regularisation * options.regularisation_factor,
-                       options.regularisation_max);
+          raise_regularisation(options);
           continue;
         }
         const T predicted = -(dV1 + dV2);
         result.predicted_decrease = predicted;
-        const T resolution = options.precision_floor * std::abs(cost);
+        const T scale = detail::HasLinearCost<Problem>::value
+                            ? std::max(std::abs(cost), cost_scale)
+                            : std::abs(cost);
+        const T resolution = options.precision_floor * scale;
         /*
         A step that the model says makes the plan worse, by more than the type
         resolves, or that is not finite, is not a solution: a stage QP whose
         pass budget ran out from a poor warm start can return one. Its gains are
         not used. The stage QPs start again from zero, from which they cannot
-        end uphill, and the pass is repeated; a pass that is not finite also
-        raises the regularisation. If the retries run out the solve makes no
-        progress.
+        end uphill, and the pass is repeated; a pass that is not finite, or that
+        already started from zero, also raises the regularisation. If the
+        retries run out the solve makes no progress.
         */
         if (!std::isfinite(predicted) || predicted < -resolution) {
           result.invalid_predictions++;
+          bool had_warm_start = false;
           for (int k = 0; k < N; k++) {
-            ws.step[k].setZero();
+            if (!ws.step[k].isZero(T(0))) {
+              had_warm_start = true;
+              ws.step[k].setZero();
+            }
           }
-          if (!std::isfinite(predicted)) {
-            regularisation =
-                std::min(regularisation * options.regularisation_factor,
-                         options.regularisation_max);
+          if (!std::isfinite(predicted) || !had_warm_start) {
+            raise_regularisation(options);
           }
           continue;
         }
@@ -246,7 +257,28 @@ class Solver {
             std::abs(predicted - refused) <= T(0.01) * refused) {
           break;
         }
-        commit_gains();
+        if (predicted < T(0)) {
+          /* Slightly uphill within resolution: do not commit gains or declare
+             convergence. If every stage QP finished, start from zero with more
+             regularisation so the retry does not repeat the same pass. */
+          if (stage_qps_finished) {
+            for (int k = 0; k < N; k++) {
+              ws.step[k].setZero();
+            }
+            raise_regularisation(options);
+          }
+          continue;
+        }
+        /*
+        Commit the first valid backward pass's gains (lowest regularisation) for
+        NoProgress, and overwrite them only when a later retry is accepted or
+        converges, so refused retries climbing the regularisation ladder do not
+        replace good gains with heavily damped ones.
+        */
+        if (gains_committed_retry < 0) {
+          commit_gains();
+          gains_committed_retry = retry;
+        }
         /*
         A predicted decrease of exactly zero (every stage's step is zero, as at
         an exact optimum of zero cost) is convergence whatever the floor: no
@@ -258,6 +290,9 @@ class Solver {
         if (stage_qps_finished &&
             (predicted == T(0) ||
              (options.precision_floor > T(0) && predicted < resolution))) {
+          if (gains_committed_retry != retry) {
+            commit_gains();
+          }
           converged = true;
           break;
         }
@@ -281,8 +316,13 @@ class Solver {
           result.finite_line_search_trials++;
           if (expected > T(0) &&
               (cost - trial_cost) > options.accept_ratio * expected) {
+            if (gains_committed_retry != retry) {
+              commit_gains();
+              gains_committed_retry = retry;
+            }
             accept();
             cost = trial_cost;
+            cost_scale = trial_cost_scale;
             result.stages_on_bound = bound_stages;
             accepted = true;
             break;
@@ -292,6 +332,9 @@ class Solver {
               stage_qps_finished && cost >= T(0) && cost <= tolerance &&
               trial_cost >= T(0) && trial_cost <= tolerance &&
               predicted <= tolerance) {
+            if (gains_committed_retry != retry) {
+              commit_gains();
+            }
             converged = true;
             break;
           }
@@ -305,9 +348,7 @@ class Solver {
                        options.regularisation_min);
         } else {
           refused = predicted;
-          regularisation =
-              std::min(regularisation * options.regularisation_factor,
-                       options.regularisation_max);
+          raise_regularisation(options);
         }
       }
       if (converged) {
@@ -341,20 +382,36 @@ class Solver {
      plan. Returns its cost. */
   T rollout(const Problem& problem, const State& x0, int& bound_stages) {
     bound_stages = 0;
+    trial_cost_scale = T(0);
+    if (!detail::finite<Problem>(x0)) {
+      return std::numeric_limits<T>::quiet_NaN();
+    }
     ws.trial_x[0] = x0;
     T cost = T(0);
     for (int k = 0; k < N; k++) {
+      if (!ws.plan.u[k].allFinite()) {
+        return std::numeric_limits<T>::quiet_NaN();
+      }
       const Control u =
           ws.plan.u[k].cwiseMax(ws.lower[k]).cwiseMin(ws.upper[k]);
       ws.trial_u[k] = u;
       bound_stages += on_bound(k, u);
-      cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
+      if constexpr (detail::HasLinearCost<Problem>::value) {
+        cost +=
+            detail::stage_cost(problem, k, ws.trial_x[k], u, trial_cost_scale);
+      } else {
+        cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
+      }
       ws.trial_x[k + 1] = problem.step(k, ws.trial_x[k], u);
       if (!detail::finite<Problem>(ws.trial_x[k + 1])) {
         return std::numeric_limits<T>::quiet_NaN();
       }
     }
-    return cost + detail::terminal_cost(problem, ws.trial_x[N]);
+    const T terminal = detail::terminal_cost(problem, ws.trial_x[N]);
+    if constexpr (detail::HasLinearCost<Problem>::value) {
+      trial_cost_scale += terminal;
+    }
+    return cost + terminal;
   }
 
   /* The step's Jacobians at every stage of the plan, normalised. With
@@ -602,24 +659,39 @@ class Solver {
   T forward(const Problem& problem, const State& x0, T alpha,
             int& bound_stages) {
     bound_stages = 0;
+    trial_cost_scale = T(0);
+    if (!detail::finite<Problem>(x0)) {
+      return std::numeric_limits<T>::quiet_NaN();
+    }
     ws.trial_x[0] = x0;
     T cost = T(0);
     for (int k = 0; k < N; k++) {
       const Tangent deviation =
           Problem::difference(ws.trial_x[k], ws.plan.x[k]);
-      const Control u = (ws.plan.u[k] + alpha * Du.cwiseProduct(ws.step[k]) +
-                         ws.gain[k] * deviation)
-                            .cwiseMax(ws.lower[k])
-                            .cwiseMin(ws.upper[k]);
+      const Control raw(ws.plan.u[k] + alpha * Du.cwiseProduct(ws.step[k]) +
+                        ws.gain[k] * deviation);
+      if (!raw.allFinite()) {
+        return std::numeric_limits<T>::quiet_NaN();
+      }
+      const Control u = raw.cwiseMax(ws.lower[k]).cwiseMin(ws.upper[k]);
       ws.trial_u[k] = u;
       bound_stages += on_bound(k, u);
-      cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
+      if constexpr (detail::HasLinearCost<Problem>::value) {
+        cost +=
+            detail::stage_cost(problem, k, ws.trial_x[k], u, trial_cost_scale);
+      } else {
+        cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
+      }
       ws.trial_x[k + 1] = problem.step(k, ws.trial_x[k], u);
       if (!detail::finite<Problem>(ws.trial_x[k + 1])) {
         return std::numeric_limits<T>::quiet_NaN();
       }
     }
-    return cost + detail::terminal_cost(problem, ws.trial_x[N]);
+    const T terminal = detail::terminal_cost(problem, ws.trial_x[N]);
+    if constexpr (detail::HasLinearCost<Problem>::value) {
+      trial_cost_scale += terminal;
+    }
+    return cost + terminal;
   }
 
   /* The regularisation in force, in normalised units. */
@@ -634,6 +706,7 @@ class Solver {
   Tangent Dx = Tangent::Ones();
   Tangent inverse_Dx = Tangent::Ones();
   Control Du = Control::Ones();
+  T trial_cost_scale = T(0);
   /*
   The products of the scales that normalise the Jacobians and the cost
   expansion, made once a solve: scale_A(i, j) is inverse_Dx(i) Dx(j), and so on.
@@ -643,6 +716,14 @@ class Solver {
   MatB scale_B;
   Gain scale_ux;
   MatU scale_uu;
+
+  void raise_regularisation(const Options<T>& options) {
+    const T raised = regularisation > T(0)
+                         ? regularisation * options.regularisation_factor
+                         : options.regularisation_min;
+    regularisation = std::min(std::max(raised, options.regularisation_min),
+                              options.regularisation_max);
+  }
 
   void scale_products() {
     for (int j = 0; j < NX; j++) {

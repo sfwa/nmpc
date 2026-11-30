@@ -151,18 +151,32 @@ struct HasControlScale<P, std::void_t<decltype(typename Tr<P>::Control(
     : std::true_type {};
 
 template <class P, class = void>
-struct HasLinearCost : std::false_type {};
+struct HasLinearCostFn : std::false_type {};
 template <class P>
-struct HasLinearCost<
+struct HasLinearCostFn<
     P, std::void_t<decltype(std::declval<const P&>().linear_cost(
-                       0, std::declval<const typename Tr<P>::State&>(),
-                       std::declval<const typename Tr<P>::Control&>())),
-                   decltype(std::declval<const P&>().linear_cost_gradient(
-                       0, std::declval<const typename Tr<P>::State&>(),
-                       std::declval<const typename Tr<P>::Control&>(),
-                       std::declval<typename Tr<P>::Tangent&>(),
-                       std::declval<typename Tr<P>::Control&>()))>>
-    : std::true_type {};
+           0, std::declval<const typename Tr<P>::State&>(),
+           std::declval<const typename Tr<P>::Control&>()))>> : std::true_type {
+};
+
+template <class P, class = void>
+struct HasLinearCostGradientFn : std::false_type {};
+template <class P>
+struct HasLinearCostGradientFn<
+    P, std::void_t<decltype(std::declval<const P&>().linear_cost_gradient(
+           0, std::declval<const typename Tr<P>::State&>(),
+           std::declval<const typename Tr<P>::Control&>(),
+           std::declval<typename Tr<P>::Tangent&>(),
+           std::declval<typename Tr<P>::Control&>()))>> : std::true_type {};
+
+template <class P>
+struct HasLinearCost
+    : std::integral_constant<bool, HasLinearCostFn<P>::value &&
+                                       HasLinearCostGradientFn<P>::value> {
+  static_assert(HasLinearCostFn<P>::value == HasLinearCostGradientFn<P>::value,
+                "A problem must provide both linear_cost and "
+                "linear_cost_gradient, or neither");
+};
 
 template <class P, class = void>
 struct HasCostExpansion : std::false_type {};
@@ -244,18 +258,30 @@ bool finite(const typename Tr<P>::State& x) {
 template <class P>
 typename Tr<P>::T stage_cost(const P& problem, int k,
                              const typename Tr<P>::State& x,
-                             const typename Tr<P>::Control& u) {
+                             const typename Tr<P>::Control& u,
+                             typename Tr<P>::T& scale) {
   using T = typename Tr<P>::T;
   T cost = T(0);
   if constexpr (Tr<P>::NR > 0) {
     typename Tr<P>::StageResidual r;
     problem.stage_residual(k, x, u, r);
     cost = T(0.5) * r.squaredNorm();
+    scale += cost;
   }
   if constexpr (HasLinearCost<P>::value) {
-    cost += problem.linear_cost(k, x, u);
+    const T linear = problem.linear_cost(k, x, u);
+    cost += linear;
+    scale += std::abs(linear);
   }
   return cost;
+}
+
+template <class P>
+typename Tr<P>::T stage_cost(const P& problem, int k,
+                             const typename Tr<P>::State& x,
+                             const typename Tr<P>::Control& u) {
+  typename Tr<P>::T scale = typename Tr<P>::T(0);
+  return stage_cost(problem, k, x, u, scale);
 }
 
 template <class P>

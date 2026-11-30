@@ -38,7 +38,7 @@ struct CheckResult {
   void consider(T analytic, T numerical, int i, int j, T tolerance) {
     const T e =
         std::abs(analytic - numerical) / std::max(T(1), std::abs(numerical));
-    if (!(e <= error)) {
+    if (!std::isnan(error) && (std::isnan(e) || e > error)) {
       error = e;
       row = i;
       column = j;
@@ -47,7 +47,8 @@ struct CheckResult {
   }
 
   void merge(const CheckResult& other) {
-    if (other.error > error) {
+    if (!std::isnan(error) &&
+        (std::isnan(other.error) || other.error > error)) {
       error = other.error;
       row = other.row;
       column = other.column;

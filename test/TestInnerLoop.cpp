@@ -1,4 +1,5 @@
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "NMPC/InnerLoop.h"
@@ -252,4 +253,79 @@ TYPED_TEST(InnerLoopTest, CascadeComparesRatesInOneFrame) {
   EXPECT_NEAR(m2.x(), -c.kp.x() * inertia.x() * T(0.1), T(1e-5));
   EXPECT_NEAR(m2.y(), T(0), T(1e-5));
   EXPECT_NEAR(m2.z(), T(0), T(1e-5));
+}
+
+TYPED_TEST(InnerLoopTest, PathTableHandlesNaNAndEmptyDuration) {
+  typedef TypeParam T;
+  NMPC::PathTable<T, 1> empty;
+  EXPECT_EQ(empty.duration(), T(0));
+
+  std::vector<T> all;
+  for (int i = 0; i < 10; i++) {
+    all.push_back(T(i));
+  }
+  NMPC::PathTable<T, 1> table;
+  table.rows = all.data() + 4;
+  table.count = 10;
+  table.first = 4;
+  table.held = 3;
+  table.dt = T(1);
+  const auto s = table.span(std::numeric_limits<T>::quiet_NaN());
+  EXPECT_EQ(table.misses, 1);
+  EXPECT_EQ(s.r0(0), T(4));
+  EXPECT_EQ(s.r1(0), T(5));
+  EXPECT_EQ(s.a, T(0));
+  table.hold(all.data(), 10, T(1));
+  EXPECT_EQ(table.misses, 0);
+}
+
+TYPED_TEST(InnerLoopTest, ClampPreservesNaN) {
+  typedef TypeParam T;
+  const NMPC::Vector<T, 2> lower(T(-1), T(-1)), upper(T(1), T(1));
+  const NMPC::Vector<T, 2> u(std::numeric_limits<T>::quiet_NaN(), T(2));
+  const NMPC::Vector<T, 2> clamped = NMPC::clamp(u, lower, upper);
+  EXPECT_TRUE(std::isnan(clamped(0)));
+  EXPECT_EQ(clamped(1), T(1));
+}
+
+TYPED_TEST(InnerLoopTest, ButterworthLowCutoffKeepsAccurateDCGain) {
+  typedef TypeParam T;
+  NMPC::Butterworth2<T> f;
+  f.design(T(1), T(1000));
+  /* When primed at a steady value, delta form holds it with zero drift. */
+  f.x1 = f.x2 = f.y1 = f.y2 = T(1);
+  T y = T(1);
+  for (int i = 0; i < 5000; i++) {
+    y = f(T(1));
+  }
+  EXPECT_EQ(y, T(1));
+  /* From zero, the step response reaches unity without DF-I drift or stall. */
+  f.reset();
+  for (int i = 0; i < 20000; i++) {
+    y = f(T(1));
+  }
+  EXPECT_NEAR(double(y), 1.0, 1e-5);
+}
+
+TYPED_TEST(InnerLoopTest, CascadeHasNoDerivativeKickAfterReset) {
+  typedef TypeParam T;
+  NMPC::AttitudeCascade<T> c;
+  c.design(T(0.001));
+  const NMPC::Vector<T, 3> inertia(T(0.02), T(0.02), T(0.04)),
+      zero = NMPC::Vector<T, 3>::Zero();
+  const NMPC::Quaternion<T> level = NMPC::Quaternion<T>::Identity();
+  const T angle = T(0.1);
+  const NMPC::Quaternion<T> rolled(
+      Eigen::AngleAxis<T>(angle, NMPC::Vector<T, 3>::UnitX()));
+
+  const NMPC::Vector<T, 3> m0 = c.moment(rolled, zero, level, zero, inertia);
+  EXPECT_TRUE(c.derivative.isZero());
+  const T expected_p = -inertia.x() * c.kp.x() * c.k_attitude.x() * angle;
+  EXPECT_NEAR(double(m0.x()), double(expected_p), 1e-5);
+
+  /* A change in rate on the next tick engages the filtered derivative. */
+  const NMPC::Vector<T, 3> m1 = c.moment(
+      rolled, NMPC::Vector<T, 3>(T(0.1), T(0), T(0)), level, zero, inertia);
+  EXPECT_LT(c.derivative.x(), T(0));
+  EXPECT_LT(m1.x(), expected_p);
 }

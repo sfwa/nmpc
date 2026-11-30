@@ -416,3 +416,95 @@ TYPED_TEST(BoxQPTest, ReportsWhetherItFinished) {
             0);
   EXPECT_TRUE(finished);
 }
+
+TYPED_TEST(BoxQPTest, DoesNotCycleWhenCoupledRoundingPullsAHeldVariable) {
+  /*
+  A well-conditioned 3x3 QP whose free variables are much larger than a held
+  variable: rounding in the 2x2 solve can leave the held variable's gradient
+  pulling inward past its own row scale even though the 3x3 target pushes back
+  into the bound. The method must finish instead of cycling release/re-hold.
+  */
+  typedef TypeParam T;
+  const T eps = std::numeric_limits<T>::epsilon();
+  NMPC::Matrix<T, 3, 3> H;
+  H << T(2), T(-1), T(-1), T(-1), T(2), T(0), T(-1), T(0), T(1.01);
+  const T large = std::is_same<T, float>::value ? T(1000) : T(1e6);
+  const NMPC::Vector<T, 3> lower(-T(10) * large, -T(10) * large, T(0));
+  const NMPC::Vector<T, 3> upper(T(10) * large, T(10) * large, T(10) * large);
+  for (const int k : {-500, -100, -1, 0, 1, 100, 500}) {
+    const NMPC::Vector<T, 3> g(large - T(2), T(1) - T(2) * large,
+                               T(1) + T(k) * eps);
+    NMPC::Vector<T, 3> d = NMPC::Vector<T, 3>::Zero();
+    Eigen::Array<bool, 3, 1> held;
+    Eigen::LLT<NMPC::Matrix<T, 3, 3>> factor;
+    bool finished = false;
+    const int passes = NMPC::solve_box_qp<T, 3>(
+        H, g, lower, upper, d, held, factor, 32, T(16) * eps, &finished);
+    ASSERT_GT(passes, 0) << k;
+    EXPECT_TRUE(finished) << k;
+    EXPECT_LT(passes, 32) << k;
+    EXPECT_GE(d(2), T(0)) << k;
+  }
+}
+
+TYPED_TEST(BoxQPTest, DoesNotStopPrematurelyOnAnIllConditionedWarmStart) {
+  /*
+  With an ill-conditioned H, a non-optimal warm start can satisfy |g + H d| <=
+  tolerance * (|g| + |H| |d|). The solver must still solve over the free
+  variables instead of returning the warm start as the minimiser.
+  */
+  typedef TypeParam T;
+  const T eps = std::numeric_limits<T>::epsilon();
+  const T delta = std::is_same<T, float>::value ? T(1e-6) : T(1e-14);
+  NMPC::Matrix<T, 2, 2> H;
+  H << T(1), T(1), T(1), T(1) + delta;
+  const NMPC::Vector<T, 2> g = NMPC::Vector<T, 2>::Zero();
+  const NMPC::Vector<T, 2> lower(T(-10), T(-10)), upper(T(10), T(10));
+  NMPC::Vector<T, 2> d(T(1), T(-1));
+  Eigen::Array<bool, 2, 1> held;
+  Eigen::LLT<NMPC::Matrix<T, 2, 2>> factor;
+  bool finished = false;
+  const int passes = NMPC::solve_box_qp<T, 2>(
+      H, g, lower, upper, d, held, factor, 32, T(16) * eps, &finished);
+  ASSERT_GT(passes, 0);
+  EXPECT_TRUE(finished);
+  EXPECT_NEAR(double(d(0)), 0.0, 1e-6);
+  EXPECT_NEAR(double(d(1)), 0.0, 1e-6);
+}
+
+TYPED_TEST(BoxQPTest, RejectsNonFiniteInputs) {
+  typedef TypeParam T;
+  const T nan = std::numeric_limits<T>::quiet_NaN();
+  const NMPC::Matrix<T, 2, 2> I = NMPC::Matrix<T, 2, 2>::Identity();
+  const NMPC::Vector<T, 2> lower(T(-1), T(-1)), upper(T(1), T(1));
+  Eigen::Array<bool, 2, 1> held;
+  Eigen::LLT<NMPC::Matrix<T, 2, 2>> factor;
+  bool finished = true;
+
+  NMPC::Vector<T, 2> d = NMPC::Vector<T, 2>::Zero();
+  EXPECT_EQ((NMPC::solve_box_qp<T, 2>(
+                I, NMPC::Vector<T, 2>(nan, T(0)), lower, upper, d, held, factor,
+                32, T(16) * std::numeric_limits<T>::epsilon(), &finished)),
+            -1);
+  EXPECT_FALSE(finished);
+
+  NMPC::Matrix<T, 2, 2> H_nan = I;
+  H_nan(0, 0) = nan;
+  d.setZero();
+  finished = true;
+  EXPECT_EQ(
+      (NMPC::solve_box_qp<T, 2>(
+          H_nan, NMPC::Vector<T, 2>(T(1), T(1)), lower, upper, d, held, factor,
+          32, T(16) * std::numeric_limits<T>::epsilon(), &finished)),
+      -1);
+  EXPECT_FALSE(finished);
+
+  d.setZero();
+  finished = true;
+  EXPECT_EQ((NMPC::solve_box_qp<T, 2>(
+                I, NMPC::Vector<T, 2>(T(1), T(1)),
+                NMPC::Vector<T, 2>(nan, T(-1)), upper, d, held, factor, 32,
+                T(16) * std::numeric_limits<T>::epsilon(), &finished)),
+            -1);
+  EXPECT_FALSE(finished);
+}
