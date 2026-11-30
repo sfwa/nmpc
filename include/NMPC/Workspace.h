@@ -39,6 +39,50 @@ struct JacobianStore {
 template <class MatA, class MatB, int N>
 struct JacobianStore<MatA, MatB, N, Jacobians::PerStage> {};
 
+template <class StageResidual, int N, bool Enabled>
+struct StageResidualStore {
+  StageResidual data[2][N];
+  int active = 0;
+  bool valid = false;
+
+  const StageResidual& plan(int k) const { return data[active][k]; }
+  StageResidual& trial(int k) { return data[1 - active][k]; }
+  void accept() {
+    active = 1 - active;
+    valid = true;
+  }
+  void invalidate() { valid = false; }
+};
+
+template <class StageResidual, int N>
+struct StageResidualStore<StageResidual, N, false> {
+  static constexpr bool valid = false;
+  void accept() {}
+  void invalidate() {}
+};
+
+template <class TerminalResidual, bool Enabled>
+struct TerminalResidualStore {
+  TerminalResidual data[2];
+  int active = 0;
+  bool valid = false;
+
+  const TerminalResidual& plan() const { return data[active]; }
+  TerminalResidual& trial() { return data[1 - active]; }
+  void accept() {
+    active = 1 - active;
+    valid = true;
+  }
+  void invalidate() { valid = false; }
+};
+
+template <class TerminalResidual>
+struct TerminalResidualStore<TerminalResidual, false> {
+  static constexpr bool valid = false;
+  void accept() {}
+  void invalidate() {}
+};
+
 }  // namespace detail
 
 /*
@@ -86,6 +130,18 @@ struct Workspace {
   /* The bounds in force for this solve, read from the problem once. */
   Control lower[N];
   Control upper[N];
+
+  /* Cached stage and terminal residuals from the last rollout or accepted
+     forward pass, avoiding duplicate stage_residual / terminal_residual calls
+     in the backward pass when no custom cost_expansion is provided. */
+  detail::StageResidualStore<typename Traits::StageResidual, N,
+                             !detail::HasCostExpansion<Problem>::value &&
+                                 (Traits::NR > 0)>
+      stage_residuals;
+  detail::TerminalResidualStore<typename Traits::TerminalResidual,
+                                !detail::HasTerminalExpansion<Problem>::value &&
+                                    (Traits::NT > 0)>
+      terminal_residual;
 };
 
 }  // namespace NMPC

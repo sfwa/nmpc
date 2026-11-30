@@ -76,6 +76,7 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
   if (!H.allFinite() || !g.allFinite()) {
     return -1;
   }
+  bool d_is_zero = true;
   for (int i = 0; i < M; i++) {
     if (std::isnan(lower(i)) || std::isnan(upper(i))) {
       return -1;
@@ -92,21 +93,42 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
     if (!std::isfinite(d(i))) {
       return -1;
     }
+    if (d(i) != T(0)) {
+      d_is_zero = false;
+    }
   }
-  Vector<T, M> gradient(g + H * d);
+  Vector<T, M> gradient;
   /* The size of the terms that make each gradient, against which a held
      variable's inward pull is compared. */
   Vector<T, M> size;
-  auto measure = [&]() {
+  auto update_gradient = [&]() {
     for (int i = 0; i < M; i++) {
-      T s = std::abs(g(i));
-      for (int j = 0; j < M; j++) {
-        s += std::abs(H(i, j) * d(j));
+      gradient(i) = g(i);
+      size(i) = std::abs(g(i));
+    }
+    for (int j = 0; j < M; j++) {
+      const T dj = d(j);
+      if (dj == T(0)) {
+        continue;
       }
-      size(i) = tolerance * s;
+      for (int i = 0; i < M; i++) {
+        const T term = H(i, j) * dj;
+        gradient(i) += term;
+        size(i) += std::abs(term);
+      }
+    }
+    for (int i = 0; i < M; i++) {
+      size(i) *= tolerance;
     }
   };
-  measure();
+  if (d_is_zero) {
+    gradient = g;
+    for (int i = 0; i < M; i++) {
+      size(i) = tolerance * std::abs(g(i));
+    }
+  } else {
+    update_gradient();
+  }
   for (int i = 0; i < M; i++) {
     held(i) = !(upper(i) > lower(i)) ||
               (d(i) <= lower(i) && gradient(i) > size(i)) ||
@@ -115,21 +137,33 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
 
   Eigen::Array<bool, M, 1> factored_for = held;
   bool factored = false;
+  Vector<T, M> inv_diag(Vector<T, M>::Ones());
   /* The factorisation with the rows and columns of the held variables made the
-     identity. */
+     identity, plus the pre-inverted diagonal for fast back-substitution. */
   auto refactor = [&]() {
-    Matrix<T, M, M> masked = H;
-    for (int i = 0; i < M; i++) {
-      if (held(i)) {
-        masked.row(i).setZero();
-        masked.col(i).setZero();
-        masked(i, i) = T(1);
+    if (held.any()) {
+      Matrix<T, M, M> masked = H;
+      for (int i = 0; i < M; i++) {
+        if (held(i)) {
+          masked.row(i).setZero();
+          masked.col(i).setZero();
+          masked(i, i) = T(1);
+        }
       }
+      factor.compute(masked);
+    } else {
+      factor.compute(H);
     }
-    factor.compute(masked);
     factored_for = held;
     factored = true;
-    return factor.info() == Eigen::Success && factor.matrixLLT().allFinite();
+    if (factor.info() != Eigen::Success || !factor.matrixLLT().allFinite()) {
+      return false;
+    }
+    const Matrix<T, M, M>& L = factor.matrixLLT();
+    for (int i = 0; i < M; i++) {
+      inv_diag(i) = held(i) ? T(1) : T(1) / L(i, i);
+    }
+    return true;
   };
 
   /*
@@ -182,19 +216,44 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
 
     /* Newton step on the free variables with the held ones where they are, as
        far as the first bound. */
-    Vector<T, M> fixed = d;
+    const bool any_held = held.any();
+    Vector<T, M> target;
     for (int i = 0; i < M; i++) {
-      if (!held(i)) {
-        fixed(i) = T(0);
+      target(i) = held(i) ? T(0) : -g(i);
+    }
+    if (any_held) {
+      for (int j = 0; j < M; j++) {
+        if (held(j) && d(j) != T(0)) {
+          const T dj = d(j);
+          for (int i = 0; i < M; i++) {
+            if (!held(i)) {
+              target(i) -= H(i, j) * dj;
+            }
+          }
+        }
       }
     }
-    Vector<T, M> rhs(-(g + H * fixed));
+    const Matrix<T, M, M>& L = factor.matrixLLT();
     for (int i = 0; i < M; i++) {
       if (held(i)) {
-        rhs(i) = T(0);
+        continue;
       }
+      T v = target(i);
+      for (int m = 0; m < i; m++) {
+        v -= L(i, m) * target(m);
+      }
+      target(i) = v * inv_diag(i);
     }
-    const Vector<T, M> target(factor.solve(rhs));
+    for (int i = M - 1; i >= 0; i--) {
+      if (held(i)) {
+        continue;
+      }
+      T v = target(i);
+      for (int m = i + 1; m < M; m++) {
+        v -= L(m, i) * target(m);
+      }
+      target(i) = v * inv_diag(i);
+    }
     if (!target.allFinite()) {
       return -1;
     }
@@ -210,9 +269,11 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
       continue;
     }
     Vector<T, M> search(target - d);
-    for (int i = 0; i < M; i++) {
-      if (held(i)) {
-        search(i) = T(0);
+    if (any_held) {
+      for (int i = 0; i < M; i++) {
+        if (held(i)) {
+          search(i) = T(0);
+        }
       }
     }
     /*
@@ -248,14 +309,23 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
       to d instead could lose the target to cancellation when d is far from it
       (from 1e8 to 1 in single precision gives 0).
       */
-      for (int i = 0; i < M; i++) {
-        if (!held(i)) {
-          d(i) = target(i);
+      if (any_held) {
+        for (int i = 0; i < M; i++) {
+          if (!held(i)) {
+            d(i) = target(i);
+          }
         }
+      } else {
+        d = target;
       }
       blocked.setConstant(false);
       last_released = -1;
       at_minimiser = true;
+      if (!any_held) {
+        /* With no held variables, the next pass will terminate immediately
+           without reading gradient or size. */
+        continue;
+      }
     } else {
       if (nearest > T(0) && nearest < T(1)) {
         for (int i = 0; i < M; i++) {
@@ -283,8 +353,9 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
       last_released = -1;
       at_minimiser = false;
     }
-    gradient = g + H * d;
-    measure();
+    if (pass + 1 < max_passes) {
+      update_gradient();
+    }
   }
   return (!factored || (held != factored_for).any())
              ? (refactor() ? max_passes : -1)

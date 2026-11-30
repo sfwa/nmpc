@@ -1,15 +1,15 @@
 {
   "13.2.1": {
-    "backward pass": 2020016,
-    "backward pass, per-stage Jacobians": 2143776,
-    "first solve": 2574480,
-    "first solve, per-stage Jacobians": 2571360,
-    "line search trial": 123448,
-    "line search trial, per-stage Jacobians": 123456,
-    "linearise": 126856,
-    "rollout": 111496,
-    "rollout, per-stage Jacobians": 111496,
-    "solve": 2473824,
-    "solve, per-stage Jacobians": 2470732
+    "backward pass": 1433832,
+    "backward pass, per-stage Jacobians": 1561592,
+    "first solve": 1957120,
+    "first solve, per-stage Jacobians": 1957920,
+    "line search trial": 126272,
+    "line search trial, per-stage Jacobians": 126208,
+    "linearise": 126848,
+    "rollout": 113808,
+    "rollout, per-stage Jacobians": 113928,
+    "solve": 1914660,
+    "solve, per-stage Jacobians": 1915700
   }
 }
