@@ -137,7 +137,7 @@ int solve_box_qp(const Matrix<T, M, M>& H, const Vector<T, M>& g,
 
   Eigen::Array<bool, M, 1> factored_for = held;
   bool factored = false;
-  Vector<T, M> inv_diag;
+  Vector<T, M> inv_diag(Vector<T, M>::Ones());
   /* The factorisation with the rows and columns of the held variables made the
      identity, plus the pre-inverted diagonal for fast back-substitution. */
   auto refactor = [&]() {
