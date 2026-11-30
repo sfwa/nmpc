@@ -8,6 +8,7 @@ the repository.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <type_traits>
 
@@ -17,7 +18,506 @@ the repository.
 #include "NMPC/Result.h"
 #include "NMPC/Workspace.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NMPC_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define NMPC_NOINLINE __declspec(noinline)
+#else
+#define NMPC_NOINLINE
+#endif
+
 namespace NMPC {
+
+namespace detail {
+
+/*
+Unpacked register-blocked small-matrix kernels for column-major matrices. Tiling
+output blocks (4 x 4 in float, 4 x 2 in double to stay inside 16 double
+registers on fpv5-d16) cuts operand loads from 2.0 down to 0.5-0.75 per FMA
+with zero packing or stack buffers, uses compile-time strides, and auto-
+vectorizes cleanly on desktop CPUs.
+*/
+template <class T, int K, int M, int N, bool Accumulate>
+void matmul_tn(const Matrix<T, K, M>& A, const Matrix<T, K, N>& B,
+               Matrix<T, M, N>& C) {
+  const T* a_data = A.data();
+  const T* b_data = B.data();
+  auto init = [&](int row, int col) -> T {
+    if constexpr (Accumulate) {
+      return C(row, col);
+    } else {
+      (void)row;
+      (void)col;
+      return T(0);
+    }
+  };
+  int j = 0;
+  if constexpr (sizeof(T) <= 4) {
+    for (; j + 4 <= N; j += 4) {
+      const T* b0 = b_data + std::ptrdiff_t(j) * K;
+      const T* b1 = b0 + K;
+      const T* b2 = b1 + K;
+      const T* b3 = b2 + K;
+      int i = 0;
+      for (; i + 4 <= M; i += 4) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * K;
+        const T* a1 = a0 + K;
+        const T* a2 = a1 + K;
+        const T* a3 = a2 + K;
+        T c00 = init(i + 0, j + 0), c10 = init(i + 1, j + 0),
+          c20 = init(i + 2, j + 0), c30 = init(i + 3, j + 0);
+        T c01 = init(i + 0, j + 1), c11 = init(i + 1, j + 1),
+          c21 = init(i + 2, j + 1), c31 = init(i + 3, j + 1);
+        T c02 = init(i + 0, j + 2), c12 = init(i + 1, j + 2),
+          c22 = init(i + 2, j + 2), c32 = init(i + 3, j + 2);
+        T c03 = init(i + 0, j + 3), c13 = init(i + 1, j + 3),
+          c23 = init(i + 2, j + 3), c33 = init(i + 3, j + 3);
+        for (int k = 0; k < K; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          const T bv0 = b0[k];
+          c00 += av0 * bv0;
+          c10 += av1 * bv0;
+          c20 += av2 * bv0;
+          c30 += av3 * bv0;
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+          c21 += av2 * bv1;
+          c31 += av3 * bv1;
+          const T bv2 = b2[k];
+          c02 += av0 * bv2;
+          c12 += av1 * bv2;
+          c22 += av2 * bv2;
+          c32 += av3 * bv2;
+          const T bv3 = b3[k];
+          c03 += av0 * bv3;
+          c13 += av1 * bv3;
+          c23 += av2 * bv3;
+          c33 += av3 * bv3;
+        }
+        C(i + 0, j + 0) = c00;
+        C(i + 1, j + 0) = c10;
+        C(i + 2, j + 0) = c20;
+        C(i + 3, j + 0) = c30;
+        C(i + 0, j + 1) = c01;
+        C(i + 1, j + 1) = c11;
+        C(i + 2, j + 1) = c21;
+        C(i + 3, j + 1) = c31;
+        C(i + 0, j + 2) = c02;
+        C(i + 1, j + 2) = c12;
+        C(i + 2, j + 2) = c22;
+        C(i + 3, j + 2) = c32;
+        C(i + 0, j + 3) = c03;
+        C(i + 1, j + 3) = c13;
+        C(i + 2, j + 3) = c23;
+        C(i + 3, j + 3) = c33;
+      }
+      for (; i < M; i++) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * K;
+        T c0 = init(i, j + 0), c1 = init(i, j + 1), c2 = init(i, j + 2),
+          c3 = init(i, j + 3);
+        for (int k = 0; k < K; k++) {
+          const T av = a0[k];
+          c0 += av * b0[k];
+          c1 += av * b1[k];
+          c2 += av * b2[k];
+          c3 += av * b3[k];
+        }
+        C(i, j + 0) = c0;
+        C(i, j + 1) = c1;
+        C(i, j + 2) = c2;
+        C(i, j + 3) = c3;
+      }
+    }
+  } else {
+    for (; j + 2 <= N; j += 2) {
+      const T* b0 = b_data + std::ptrdiff_t(j) * K;
+      const T* b1 = b0 + K;
+      int i = 0;
+      for (; i + 4 <= M; i += 4) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * K;
+        const T* a1 = a0 + K;
+        const T* a2 = a1 + K;
+        const T* a3 = a2 + K;
+        T c00 = init(i + 0, j + 0), c10 = init(i + 1, j + 0),
+          c20 = init(i + 2, j + 0), c30 = init(i + 3, j + 0);
+        T c01 = init(i + 0, j + 1), c11 = init(i + 1, j + 1),
+          c21 = init(i + 2, j + 1), c31 = init(i + 3, j + 1);
+        for (int k = 0; k < K; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          const T bv0 = b0[k];
+          c00 += av0 * bv0;
+          c10 += av1 * bv0;
+          c20 += av2 * bv0;
+          c30 += av3 * bv0;
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+          c21 += av2 * bv1;
+          c31 += av3 * bv1;
+        }
+        C(i + 0, j + 0) = c00;
+        C(i + 1, j + 0) = c10;
+        C(i + 2, j + 0) = c20;
+        C(i + 3, j + 0) = c30;
+        C(i + 0, j + 1) = c01;
+        C(i + 1, j + 1) = c11;
+        C(i + 2, j + 1) = c21;
+        C(i + 3, j + 1) = c31;
+      }
+      for (; i < M; i++) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * K;
+        T c0 = init(i, j + 0), c1 = init(i, j + 1);
+        for (int k = 0; k < K; k++) {
+          const T av = a0[k];
+          c0 += av * b0[k];
+          c1 += av * b1[k];
+        }
+        C(i, j + 0) = c0;
+        C(i, j + 1) = c1;
+      }
+    }
+  }
+  for (; j < N; j++) {
+    const T* b0 = b_data + std::ptrdiff_t(j) * K;
+    int i = 0;
+    for (; i + 4 <= M; i += 4) {
+      const T* a0 = a_data + std::ptrdiff_t(i) * K;
+      const T* a1 = a0 + K;
+      const T* a2 = a1 + K;
+      const T* a3 = a2 + K;
+      T c0 = init(i + 0, j), c1 = init(i + 1, j), c2 = init(i + 2, j),
+        c3 = init(i + 3, j);
+      for (int k = 0; k < K; k++) {
+        const T bv = b0[k];
+        c0 += a0[k] * bv;
+        c1 += a1[k] * bv;
+        c2 += a2[k] * bv;
+        c3 += a3[k] * bv;
+      }
+      C(i + 0, j) = c0;
+      C(i + 1, j) = c1;
+      C(i + 2, j) = c2;
+      C(i + 3, j) = c3;
+    }
+    for (; i < M; i++) {
+      const T* a0 = a_data + std::ptrdiff_t(i) * K;
+      T c0 = init(i, j);
+      for (int k = 0; k < K; k++) {
+        c0 += a0[k] * b0[k];
+      }
+      C(i, j) = c0;
+    }
+  }
+}
+
+template <class T, int M, bool Accumulate, bool Mirror, bool Self = false>
+void matmul_tn_upper_raw(const T* a_data, const T* b_data, int depth,
+                         Matrix<T, M, M>& C) {
+  if constexpr (Self) {
+    (void)b_data;
+  }
+  const T* rhs_data = Self ? a_data : b_data;
+  auto init = [&](int row, int col) -> T {
+    if constexpr (Accumulate) {
+      return C(row, col);
+    } else {
+      (void)row;
+      (void)col;
+      return T(0);
+    }
+  };
+  auto store = [&](int row, int col, T val) {
+    C(row, col) = val;
+    if constexpr (Mirror) {
+      if (row != col) {
+        C(col, row) = val;
+      }
+    }
+  };
+  int j = 0;
+  if constexpr (sizeof(T) <= 4) {
+    for (; j + 4 <= M; j += 4) {
+      const T* b0 = rhs_data + std::ptrdiff_t(j) * depth;
+      const T* b1 = b0 + depth;
+      const T* b2 = b1 + depth;
+      const T* b3 = b2 + depth;
+      int i = 0;
+      for (; i + 4 <= j; i += 4) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * depth;
+        const T* a1 = a0 + depth;
+        const T* a2 = a1 + depth;
+        const T* a3 = a2 + depth;
+        T c00 = init(i + 0, j + 0), c10 = init(i + 1, j + 0),
+          c20 = init(i + 2, j + 0), c30 = init(i + 3, j + 0);
+        T c01 = init(i + 0, j + 1), c11 = init(i + 1, j + 1),
+          c21 = init(i + 2, j + 1), c31 = init(i + 3, j + 1);
+        T c02 = init(i + 0, j + 2), c12 = init(i + 1, j + 2),
+          c22 = init(i + 2, j + 2), c32 = init(i + 3, j + 2);
+        T c03 = init(i + 0, j + 3), c13 = init(i + 1, j + 3),
+          c23 = init(i + 2, j + 3), c33 = init(i + 3, j + 3);
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          const T bv0 = b0[k];
+          c00 += av0 * bv0;
+          c10 += av1 * bv0;
+          c20 += av2 * bv0;
+          c30 += av3 * bv0;
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+          c21 += av2 * bv1;
+          c31 += av3 * bv1;
+          const T bv2 = b2[k];
+          c02 += av0 * bv2;
+          c12 += av1 * bv2;
+          c22 += av2 * bv2;
+          c32 += av3 * bv2;
+          const T bv3 = b3[k];
+          c03 += av0 * bv3;
+          c13 += av1 * bv3;
+          c23 += av2 * bv3;
+          c33 += av3 * bv3;
+        }
+        store(i + 0, j + 0, c00);
+        store(i + 1, j + 0, c10);
+        store(i + 2, j + 0, c20);
+        store(i + 3, j + 0, c30);
+        store(i + 0, j + 1, c01);
+        store(i + 1, j + 1, c11);
+        store(i + 2, j + 1, c21);
+        store(i + 3, j + 1, c31);
+        store(i + 0, j + 2, c02);
+        store(i + 1, j + 2, c12);
+        store(i + 2, j + 2, c22);
+        store(i + 3, j + 2, c32);
+        store(i + 0, j + 3, c03);
+        store(i + 1, j + 3, c13);
+        store(i + 2, j + 3, c23);
+        store(i + 3, j + 3, c33);
+      }
+      /* Diagonal 4 x 4 upper triangle (10 outputs in one pass). */
+      const T* a0 = a_data + std::ptrdiff_t(j) * depth;
+      const T* a1 = a0 + depth;
+      const T* a2 = a1 + depth;
+      const T* a3 = a2 + depth;
+      T c00 = init(j + 0, j + 0);
+      T c01 = init(j + 0, j + 1), c11 = init(j + 1, j + 1);
+      T c02 = init(j + 0, j + 2), c12 = init(j + 1, j + 2),
+        c22 = init(j + 2, j + 2);
+      T c03 = init(j + 0, j + 3), c13 = init(j + 1, j + 3),
+        c23 = init(j + 2, j + 3), c33 = init(j + 3, j + 3);
+      if constexpr (Self) {
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          c00 += av0 * av0;
+          c01 += av0 * av1;
+          c11 += av1 * av1;
+          c02 += av0 * av2;
+          c12 += av1 * av2;
+          c22 += av2 * av2;
+          c03 += av0 * av3;
+          c13 += av1 * av3;
+          c23 += av2 * av3;
+          c33 += av3 * av3;
+        }
+      } else {
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          const T bv0 = b0[k];
+          c00 += av0 * bv0;
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+          const T bv2 = b2[k];
+          c02 += av0 * bv2;
+          c12 += av1 * bv2;
+          c22 += av2 * bv2;
+          const T bv3 = b3[k];
+          c03 += av0 * bv3;
+          c13 += av1 * bv3;
+          c23 += av2 * bv3;
+          c33 += av3 * bv3;
+        }
+      }
+      store(j + 0, j + 0, c00);
+      store(j + 0, j + 1, c01);
+      store(j + 1, j + 1, c11);
+      store(j + 0, j + 2, c02);
+      store(j + 1, j + 2, c12);
+      store(j + 2, j + 2, c22);
+      store(j + 0, j + 3, c03);
+      store(j + 1, j + 3, c13);
+      store(j + 2, j + 3, c23);
+      store(j + 3, j + 3, c33);
+    }
+  } else {
+    for (; j + 2 <= M; j += 2) {
+      const T* b0 = rhs_data + std::ptrdiff_t(j) * depth;
+      const T* b1 = b0 + depth;
+      int i = 0;
+      for (; i + 4 <= j; i += 4) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * depth;
+        const T* a1 = a0 + depth;
+        const T* a2 = a1 + depth;
+        const T* a3 = a2 + depth;
+        T c00 = init(i + 0, j + 0), c10 = init(i + 1, j + 0),
+          c20 = init(i + 2, j + 0), c30 = init(i + 3, j + 0);
+        T c01 = init(i + 0, j + 1), c11 = init(i + 1, j + 1),
+          c21 = init(i + 2, j + 1), c31 = init(i + 3, j + 1);
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k], av2 = a2[k], av3 = a3[k];
+          const T bv0 = b0[k];
+          c00 += av0 * bv0;
+          c10 += av1 * bv0;
+          c20 += av2 * bv0;
+          c30 += av3 * bv0;
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+          c21 += av2 * bv1;
+          c31 += av3 * bv1;
+        }
+        store(i + 0, j + 0, c00);
+        store(i + 1, j + 0, c10);
+        store(i + 2, j + 0, c20);
+        store(i + 3, j + 0, c30);
+        store(i + 0, j + 1, c01);
+        store(i + 1, j + 1, c11);
+        store(i + 2, j + 1, c21);
+        store(i + 3, j + 1, c31);
+      }
+      for (; i < j; i++) {
+        const T* a0 = a_data + std::ptrdiff_t(i) * depth;
+        T c0 = init(i, j + 0), c1 = init(i, j + 1);
+        for (int k = 0; k < depth; k++) {
+          const T av = a0[k];
+          c0 += av * b0[k];
+          c1 += av * b1[k];
+        }
+        store(i, j + 0, c0);
+        store(i, j + 1, c1);
+      }
+      const T* a0 = a_data + std::ptrdiff_t(j) * depth;
+      const T* a1 = a0 + depth;
+      T c00 = init(j + 0, j + 0), c01 = init(j + 0, j + 1),
+        c11 = init(j + 1, j + 1);
+      if constexpr (Self) {
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k];
+          c00 += av0 * av0;
+          c01 += av0 * av1;
+          c11 += av1 * av1;
+        }
+      } else {
+        for (int k = 0; k < depth; k++) {
+          const T av0 = a0[k], av1 = a1[k];
+          c00 += av0 * b0[k];
+          const T bv1 = b1[k];
+          c01 += av0 * bv1;
+          c11 += av1 * bv1;
+        }
+      }
+      store(j + 0, j + 0, c00);
+      store(j + 0, j + 1, c01);
+      store(j + 1, j + 1, c11);
+    }
+  }
+  for (; j < M; j++) {
+    const T* b0 = rhs_data + std::ptrdiff_t(j) * depth;
+    int i = 0;
+    for (; i + 4 <= j + 1; i += 4) {
+      const T* a0 = a_data + std::ptrdiff_t(i) * depth;
+      const T* a1 = a0 + depth;
+      const T* a2 = a1 + depth;
+      const T* a3 = a2 + depth;
+      T c0 = init(i + 0, j), c1 = init(i + 1, j), c2 = init(i + 2, j),
+        c3 = init(i + 3, j);
+      for (int k = 0; k < depth; k++) {
+        const T bv = b0[k];
+        c0 += a0[k] * bv;
+        c1 += a1[k] * bv;
+        c2 += a2[k] * bv;
+        c3 += a3[k] * bv;
+      }
+      store(i + 0, j, c0);
+      store(i + 1, j, c1);
+      store(i + 2, j, c2);
+      store(i + 3, j, c3);
+    }
+    for (; i <= j; i++) {
+      const T* a0 = a_data + std::ptrdiff_t(i) * depth;
+      T c0 = init(i, j);
+      if (Self && i == j) {
+        for (int k = 0; k < depth; k++) {
+          const T av = a0[k];
+          c0 += av * av;
+        }
+      } else {
+        for (int k = 0; k < depth; k++) {
+          c0 += a0[k] * b0[k];
+        }
+      }
+      store(i, j, c0);
+    }
+  }
+}
+
+template <class T, int K, int M, bool Accumulate, bool Mirror>
+void matmul_tn_upper(const Matrix<T, K, M>& A, const Matrix<T, K, M>& B,
+                     Matrix<T, M, M>& C) {
+  matmul_tn_upper_raw<T, M, Accumulate, Mirror, false>(A.data(), B.data(), K,
+                                                       C);
+}
+
+template <class T, int K, int M, bool Accumulate, bool Mirror>
+void matmul_syrk_upper(const Matrix<T, K, M>& A, Matrix<T, M, M>& C) {
+  matmul_tn_upper_raw<T, M, Accumulate, Mirror, true>(A.data(), A.data(), K, C);
+}
+
+template <class T, int K, int M, bool Accumulate>
+void matvec_tn(const Matrix<T, K, M>& A, const Vector<T, K>& v,
+               Vector<T, M>& out) {
+  const T* a_data = A.data();
+  const T* v_data = v.data();
+  auto init = [&](int row) -> T {
+    if constexpr (Accumulate) {
+      return out(row);
+    } else {
+      (void)row;
+      return T(0);
+    }
+  };
+  int i = 0;
+  for (; i + 4 <= M; i += 4) {
+    const T* a0 = a_data + std::ptrdiff_t(i) * K;
+    const T* a1 = a0 + K;
+    const T* a2 = a1 + K;
+    const T* a3 = a2 + K;
+    T c0 = init(i + 0), c1 = init(i + 1), c2 = init(i + 2), c3 = init(i + 3);
+    for (int k = 0; k < K; k++) {
+      const T vk = v_data[k];
+      c0 += a0[k] * vk;
+      c1 += a1[k] * vk;
+      c2 += a2[k] * vk;
+      c3 += a3[k] * vk;
+    }
+    out(i + 0) = c0;
+    out(i + 1) = c1;
+    out(i + 2) = c2;
+    out(i + 3) = c3;
+  }
+  for (; i < M; i++) {
+    const T* a0 = a_data + std::ptrdiff_t(i) * K;
+    T c0 = init(i);
+    for (int k = 0; k < K; k++) {
+      c0 += a0[k] * v_data[k];
+    }
+    out(i) = c0;
+  }
+}
+
+}  // namespace detail
 
 /*
 Box-constrained Gauss-Newton iLQR with a feasible rollout.
@@ -100,6 +600,7 @@ class Solver {
     }
     ws.plan.x[N] = x0;
     ws.solved = false;
+    invalidate_residuals();
   }
 
   /*
@@ -108,14 +609,6 @@ class Solver {
   problem has one, and repeats the last stage's command and gain where it does
   not. Only the commands and gains matter to the next solve, which starts with a
   rollout; the states are shifted so that the plan stays readable.
-
-  The stage QPs' steps, which start the next solve's stage QPs, stay with their
-  stage numbers and are not shifted. That is what the review prototype did, and
-  the reference flights were flown with it. The prototype's stage QP stopped on
-  an absolute test of its gradient, so where a stage's Hessian was small its
-  result depended on where it started, by up to 2e-4 N in a rotor command on the
-  multirotor. The stop is now relative (Options::box_tolerance), which leaves
-  only rounding to depend on the start.
   */
   void advance(const Problem& problem, int stages) {
     stages = std::min(std::max(stages, 0), N);
@@ -142,6 +635,7 @@ class Solver {
         ws.plan.K[k] = last_K;
       }
     }
+    invalidate_residuals();
   }
 
   /*
@@ -153,15 +647,24 @@ class Solver {
     for (int k = 0; k + 1 < N; k++) {
       ws.plan.u[k] += fraction * (ws.plan.u[k + 1] - ws.plan.u[k]);
     }
+    invalidate_residuals();
   }
 
   Result<T> solve(const Problem& problem, const State& x0,
                   const Options<T>& options) {
     Result<T> result;
-    Dx = detail::state_scale(problem);
-    Du = detail::control_scale(problem);
-    inverse_Dx = Dx.cwiseInverse();
-    scale_products();
+    if constexpr (HasScaling) {
+      const Tangent new_Dx = detail::state_scale(problem);
+      const Control new_Du = detail::control_scale(problem);
+      if (!scales.ready || new_Dx != scales.Dx || new_Du != scales.Du) {
+        scales.Dx = new_Dx;
+        scales.Du = new_Du;
+        scales.inverse_Dx = new_Dx.cwiseInverse();
+        scales.inverse_Du = new_Du.cwiseInverse();
+        scale_products();
+        scales.ready = true;
+      }
+    }
     for (int k = 0; k < N; k++) {
       problem.control_bounds(k, ws.lower[k], ws.upper[k]);
       for (int i = 0; i < NU; i++) {
@@ -321,6 +824,16 @@ class Solver {
               gains_committed_retry = retry;
             }
             accept();
+            if (alpha == T(1)) {
+              for (int k = 0; k < N; k++) {
+                ws.step[k].setZero();
+              }
+            } else {
+              const T remainder = T(1) - alpha;
+              for (int k = 0; k < N; k++) {
+                ws.step[k] *= remainder;
+              }
+            }
             cost = trial_cost;
             cost_scale = trial_cost_scale;
             result.stages_on_bound = bound_stages;
@@ -396,21 +909,13 @@ class Solver {
           ws.plan.u[k].cwiseMax(ws.lower[k]).cwiseMin(ws.upper[k]);
       ws.trial_u[k] = u;
       bound_stages += on_bound(k, u);
-      if constexpr (detail::HasLinearCost<Problem>::value) {
-        cost +=
-            detail::stage_cost(problem, k, ws.trial_x[k], u, trial_cost_scale);
-      } else {
-        cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
-      }
+      cost += evaluate_stage_cost(problem, k, ws.trial_x[k], u);
       ws.trial_x[k + 1] = problem.step(k, ws.trial_x[k], u);
       if (!detail::finite<Problem>(ws.trial_x[k + 1])) {
         return std::numeric_limits<T>::quiet_NaN();
       }
     }
-    const T terminal = detail::terminal_cost(problem, ws.trial_x[N]);
-    if constexpr (detail::HasLinearCost<Problem>::value) {
-      trial_cost_scale += terminal;
-    }
+    const T terminal = evaluate_terminal_cost(problem, ws.trial_x[N]);
     return cost + terminal;
   }
 
@@ -429,80 +934,43 @@ class Solver {
   /* The step's Jacobians at stage k of the plan, normalised. */
   void linearise_stage(const Problem& problem, int k, MatA& A, MatB& B) const {
     problem.step_jacobian(k, ws.plan.x[k], ws.plan.u[k], A, B);
-    A = A.cwiseProduct(scale_A);
-    B = B.cwiseProduct(scale_B);
+    if constexpr (HasScaling) {
+      T* a = A.data();
+      const T* sa = scales.scale_A.data();
+      for (int i = 0; i < NX * NX; i++) {
+        a[i] *= sa[i];
+      }
+      T* b = B.data();
+      const T* sb = scales.scale_B.data();
+      for (int i = 0; i < NX * NU; i++) {
+        b[i] *= sb[i];
+      }
+    }
   }
 
   /*
   The stage's expansion carried back through its step: Qx += A' Vx, Qu += B'
-  Vx, Qxx += A' Vxx A (one triangle), Qux += B' Vxx A and Quu += B' Vxx B, with
-  every coefficient an Eigen dot product of two contiguous columns.
+  Vx, Qxx += A' Vxx A (one triangle), Qux += B' Vxx A and Quu += B' Vxx B.
 
-  It is a function of its own so that GCC inlines those dot products. Inside
-  backward(), which is large, GCC 13 at -O2 runs out of its inlining budget
-  and calls an out-of-line accessor for every term of some of them: on a
-  Cortex-M7 that was the two products with B at the quadrotor's dimensions (17
-  states, 5 commands), and most of the products at the octorotor's (21 and 9),
-  where it more than doubled the backward pass. The dot products and their order
-  are the same either way, so plans are bitwise the same wherever the compiler
-  does not fuse multiplications into additions; where it does, as GCC does on
-  the Cortex-M7, the inlined products are fused like the rest of the solver and
-  the plan moves by rounding.
+  Kept out-of-line so its VA/VB temporaries do not overlap stage_expansion()'s
+  Jacobian buffers on the call stack, and so GCC keeps the inner kernels
+  inlined without exhausting backward()'s inlining budget.
   */
-  static void expand_through_step(const MatA& A, const MatB& B,
-                                  const Tangent& Vx, const MatA& Vxx,
-                                  Tangent& Qx, Control& Qu, MatA& Qxx,
-                                  Gain& Qux, MatU& Quu) {
+  NMPC_NOINLINE static void expand_through_step(const MatA& A, const MatB& B,
+                                                const Tangent& Vx,
+                                                const MatA& Vxx, Tangent& Qx,
+                                                Control& Qu, MatA& Qxx,
+                                                Gain& Qux, MatU& Quu) {
     MatA VA;
     MatB VB;
-#if defined(EIGEN_MCU_SMALL_GEMM) && EIGEN_MCU_SMALL_GEMM
-    /* eigen-mcu provides unpacked small-matrix GEMM, triangular product, and
-       GEMV kernels without GotoBLAS packing overhead, so matrix products cut
-       operand memory traffic substantially compared to column dot loops. */
-    VA.noalias() = Vxx * A;
-    VB.noalias() = Vxx * B;
-    Qx.noalias() += A.transpose() * Vx;
-    Qu.noalias() += B.transpose() * Vx;
-    Qxx.template triangularView<Eigen::Upper>() += A.transpose() * VA;
-    Qux.noalias() += B.transpose() * VA;
-    Quu.template triangularView<Eigen::Upper>() += B.transpose() * VB;
-    for (int j = 0; j < NU; j++) {
-      for (int i = 0; i < j; i++) {
-        Quu(j, i) = Quu(i, j);
-      }
-    }
-#else
-    for (int j = 0; j < NX; j++) {
-      for (int i = 0; i < NX; i++) {
-        VA(i, j) = Vxx.col(i).dot(A.col(j));
-      }
-    }
-    for (int j = 0; j < NU; j++) {
-      for (int i = 0; i < NX; i++) {
-        VB(i, j) = Vxx.col(i).dot(B.col(j));
-      }
-    }
-    for (int i = 0; i < NX; i++) {
-      Qx(i) += A.col(i).dot(Vx);
-    }
-    for (int i = 0; i < NU; i++) {
-      Qu(i) += B.col(i).dot(Vx);
-    }
-    for (int j = 0; j < NX; j++) {
-      for (int i = 0; i <= j; i++) {
-        Qxx(i, j) += A.col(i).dot(VA.col(j));
-      }
-      for (int i = 0; i < NU; i++) {
-        Qux(i, j) += B.col(i).dot(VA.col(j));
-      }
-    }
-    for (int j = 0; j < NU; j++) {
-      for (int i = 0; i <= j; i++) {
-        Quu(i, j) += B.col(i).dot(VB.col(j));
-        Quu(j, i) = Quu(i, j);
-      }
-    }
-#endif
+    /* Vxx is symmetric with both triangles filled, so Vxx * A == Vxx' * A. */
+    detail::matmul_tn<T, NX, NX, NX, false>(Vxx, A, VA);
+    detail::matmul_tn<T, NX, NX, NU, false>(Vxx, B, VB);
+    detail::matvec_tn<T, NX, NX, true>(A, Vx, Qx);
+    detail::matvec_tn<T, NX, NU, true>(B, Vx, Qu);
+    detail::matmul_tn_upper<T, NX, NX, true, false>(A, VA, Qxx);
+    detail::matmul_tn<T, NX, NU, NX, true>(B, VA, Qux);
+    detail::matmul_tn_upper<T, NX, NU, true, true>(B, VB, Quu);
   }
 
   /*
@@ -536,8 +1004,14 @@ class Solver {
 
       MatU H = Quu;
       H.diagonal().array() += regularisation;
-      const Control lo = (ws.lower[k] - ws.plan.u[k]).cwiseQuotient(Du);
-      const Control hi = (ws.upper[k] - ws.plan.u[k]).cwiseQuotient(Du);
+      Control lo, hi;
+      if constexpr (HasScaling) {
+        lo = (ws.lower[k] - ws.plan.u[k]).cwiseProduct(scales.inverse_Du);
+        hi = (ws.upper[k] - ws.plan.u[k]).cwiseProduct(scales.inverse_Du);
+      } else {
+        lo = ws.lower[k] - ws.plan.u[k];
+        hi = ws.upper[k] - ws.plan.u[k];
+      }
       Control d = ws.step[k];
       Eigen::Array<bool, NU, 1> held;
       Eigen::LLT<MatU> factor;
@@ -551,105 +1025,191 @@ class Solver {
       stage_qps_finished = stage_qps_finished && finished;
       box_iterations += passes;
 
-      Gain rhs = -Qux;
+      int free_idx[NU];
+      int n_free = 0;
       for (int i = 0; i < NU; i++) {
-        if (held(i)) {
-          rhs.row(i).setZero();
+        if (!held(i)) {
+          free_idx[n_free++] = i;
         }
       }
+
+      if (n_free == 0) {
+        if (!d.allFinite()) {
+          return false;
+        }
+        ws.step[k] = d;
+        ws.gain[k].setZero();
+        const Control Quud(Quu * d);
+        dV1 += d.dot(Qu);
+        dV2 += T(0.5) * d.dot(Quud);
+        Vx = Qx;
+        detail::matvec_tn<T, NU, NX, true>(Qux, d, Vx);
+        for (int j = 0; j < NX; j++) {
+          Vxx(j, j) = Qxx(j, j);
+          for (int i = 0; i < j; i++) {
+            const T v = Qxx(i, j);
+            Vxx(i, j) = v;
+            Vxx(j, i) = v;
+          }
+        }
+        continue;
+      }
+
       /*
-      The gain, column by column, by forward and back substitution with the
-      stage QP's factor. Eigen 3.2.8's solve with a matrix right-hand side goes
-      through its blocked kernels, which at these sizes cost a Cortex-M7 about 5
-      % more of the backward pass and 0.7 kB more stack; its own vector solve is
-      slower still. The answer is the same to rounding. A held command's row of
-      the factor is the identity and its right-hand side is zero, so its gain is
-      zero.
+      The gain, solved against the stage QP's factor, blocked 4 columns at a
+      time over only the free rows. A held command's row of the factor is the
+      identity and its right-hand side is zero, so its gain is zero.
       */
       Gain K;
-#if defined(EIGEN_MCU_SMALL_GEMM) && EIGEN_MCU_SMALL_GEMM
-      /* eigen-mcu's fused small-LLT solve shares one pre-inverted diagonal
-         across L and L^T and blocks across RHS columns with zero extra
-         stack. */
-      K = rhs;
-      factor.solveInPlace(K);
-#else
       {
         const MatU& L = factor.matrixLLT();
-        Control inverse_diagonal;
-        for (int i = 0; i < NU; i++) {
-          inverse_diagonal(i) = T(1) / L(i, i);
+        T inv_diag[NU];
+        for (int idx = 0; idx < n_free; idx++) {
+          const int fi = free_idx[idx];
+          inv_diag[idx] = T(1) / L(fi, fi);
         }
-        for (int j = 0; j < NX; j++) {
-          Control c(rhs.col(j));
-          for (int i = 0; i < NU; i++) {
-            T v = c(i);
-            for (int m = 0; m < i; m++) {
-              v -= L(i, m) * c(m);
-            }
-            c(i) = v * inverse_diagonal(i);
-          }
-          for (int i = NU - 1; i >= 0; i--) {
-            T v = c(i);
-            for (int m = i + 1; m < NU; m++) {
-              v -= L(m, i) * c(m);
-            }
-            c(i) = v * inverse_diagonal(i);
-          }
-          K.col(j) = c;
+        if (n_free < NU) {
+          K.setZero();
         }
-      }
-#endif
-      for (int i = 0; i < NU; i++) {
-        if (held(i)) {
-          K.row(i).setZero();
+        int j = 0;
+        for (; j + 4 <= NX; j += 4) {
+          T c0[NU], c1[NU], c2[NU], c3[NU];
+          for (int idx = 0; idx < n_free; idx++) {
+            const int fi = free_idx[idx];
+            T v0 = -Qux(fi, j + 0);
+            T v1 = -Qux(fi, j + 1);
+            T v2 = -Qux(fi, j + 2);
+            T v3 = -Qux(fi, j + 3);
+            for (int m = 0; m < idx; m++) {
+              const T l = L(fi, free_idx[m]);
+              v0 -= l * c0[m];
+              v1 -= l * c1[m];
+              v2 -= l * c2[m];
+              v3 -= l * c3[m];
+            }
+            const T inv = inv_diag[idx];
+            c0[idx] = v0 * inv;
+            c1[idx] = v1 * inv;
+            c2[idx] = v2 * inv;
+            c3[idx] = v3 * inv;
+          }
+          for (int idx = n_free - 1; idx >= 0; idx--) {
+            const int fi = free_idx[idx];
+            T v0 = c0[idx], v1 = c1[idx], v2 = c2[idx], v3 = c3[idx];
+            for (int m = idx + 1; m < n_free; m++) {
+              const T l = L(free_idx[m], fi);
+              v0 -= l * c0[m];
+              v1 -= l * c1[m];
+              v2 -= l * c2[m];
+              v3 -= l * c3[m];
+            }
+            const T inv = inv_diag[idx];
+            c0[idx] = v0 * inv;
+            c1[idx] = v1 * inv;
+            c2[idx] = v2 * inv;
+            c3[idx] = v3 * inv;
+            K(fi, j + 0) = c0[idx];
+            K(fi, j + 1) = c1[idx];
+            K(fi, j + 2) = c2[idx];
+            K(fi, j + 3) = c3[idx];
+          }
+        }
+        for (; j < NX; j++) {
+          T c0[NU];
+          for (int idx = 0; idx < n_free; idx++) {
+            const int fi = free_idx[idx];
+            T v0 = -Qux(fi, j);
+            for (int m = 0; m < idx; m++) {
+              v0 -= L(fi, free_idx[m]) * c0[m];
+            }
+            c0[idx] = v0 * inv_diag[idx];
+          }
+          for (int idx = n_free - 1; idx >= 0; idx--) {
+            const int fi = free_idx[idx];
+            T v0 = c0[idx];
+            for (int m = idx + 1; m < n_free; m++) {
+              v0 -= L(free_idx[m], fi) * c0[m];
+            }
+            c0[idx] = v0 * inv_diag[idx];
+            K(fi, j) = c0[idx];
+          }
         }
       }
       if (!K.allFinite() || !d.allFinite()) {
         return false;
       }
       ws.step[k] = d;
-      for (int j = 0; j < NX; j++) {
-        for (int i = 0; i < NU; i++) {
-          ws.gain[k](i, j) = Du(i) * K(i, j) * inverse_Dx(j);
+      if constexpr (HasScaling) {
+        T* g = ws.gain[k].data();
+        const T* kd = K.data();
+        const T* sg = scales.scale_gain.data();
+        for (int i = 0; i < NU * NX; i++) {
+          g[i] = kd[i] * sg[i];
         }
+      } else {
+        ws.gain[k] = K;
       }
 
       const Control Quud(Quu * d);
       dV1 += d.dot(Qu);
       dV2 += T(0.5) * d.dot(Quud);
       const Control t = Qu + Quud;
-#if defined(EIGEN_MCU_SMALL_GEMM) && EIGEN_MCU_SMALL_GEMM
       Vx = Qx;
-      Vx.noalias() += K.transpose() * t;
-      Vx.noalias() += Qux.transpose() * d;
-      Gain M(Qux);
-      M.noalias() += Quu * K;
-      Vxx.template triangularView<Eigen::Upper>() = Qxx;
-      Vxx.template triangularView<Eigen::Upper>() += Qux.transpose() * K;
-      Vxx.template triangularView<Eigen::Upper>() += K.transpose() * M;
-      for (int j = 0; j < NX; j++) {
-        for (int i = 0; i < j; i++) {
-          Vxx(j, i) = Vxx(i, j);
-        }
-      }
-#else
-      for (int i = 0; i < NX; i++) {
-        Vx(i) = Qx(i) + K.col(i).dot(t) + Qux.col(i).dot(d);
-      }
+      detail::matvec_tn<T, NU, NX, true>(K, t, Vx);
+      detail::matvec_tn<T, NU, NX, true>(Qux, d, Vx);
       Gain M;
-      for (int j = 0; j < NX; j++) {
-        M.col(j) = Qux.col(j) + Quu * K.col(j);
+      if (n_free == NU) {
+        M = Qux;
+        detail::matmul_tn<T, NU, NU, NX, true>(Quu, K, M);
+        detail::matmul_tn_upper<T, NU, NX, true, false>(Qux, K, Qxx);
+        detail::matmul_tn_upper<T, NU, NX, true, false>(K, M, Qxx);
+      } else {
+        /* Pack the n_free active rows in place into H, Qux, K, and M so no
+           extra stack arrays are needed (j * n_free + r <= j * NU + free_idx[r]
+           for all j >= 0, r < n_free). */
+        T* quu_pack = H.data();
+        for (int c = 0; c < n_free; c++) {
+          const int fc = free_idx[c];
+          for (int r = 0; r < n_free; r++) {
+            quu_pack[std::ptrdiff_t(c) * n_free + r] = Quu(free_idx[r], fc);
+          }
+        }
+        T* qux_pack = Qux.data();
+        T* k_pack = K.data();
+        T* m_pack = M.data();
+        for (int j = 0; j < NX; j++) {
+          const T* q_src = Qux.data() + std::ptrdiff_t(j) * NU;
+          const T* k_src = K.data() + std::ptrdiff_t(j) * NU;
+          T* qj = qux_pack + std::ptrdiff_t(j) * n_free;
+          T* kj = k_pack + std::ptrdiff_t(j) * n_free;
+          for (int r = 0; r < n_free; r++) {
+            const int fr = free_idx[r];
+            qj[r] = q_src[fr];
+            kj[r] = k_src[fr];
+          }
+          T* mj = m_pack + std::ptrdiff_t(j) * n_free;
+          for (int r = 0; r < n_free; r++) {
+            T sum = qj[r];
+            const T* quu_col = quu_pack + std::ptrdiff_t(r) * n_free;
+            for (int c = 0; c < n_free; c++) {
+              sum += quu_col[c] * kj[c];
+            }
+            mj[r] = sum;
+          }
+        }
+        detail::matmul_tn_upper_raw<T, NX, true, false>(qux_pack, k_pack,
+                                                        n_free, Qxx);
+        detail::matmul_tn_upper_raw<T, NX, true, false>(k_pack, m_pack, n_free,
+                                                        Qxx);
       }
       for (int j = 0; j < NX; j++) {
-        for (int i = 0; i <= j; i++) {
-          const T v =
-              Qxx(i, j) + Qux.col(i).dot(K.col(j)) + K.col(i).dot(M.col(j));
+        Vxx(j, j) = Qxx(j, j);
+        for (int i = 0; i < j; i++) {
+          const T v = Qxx(i, j);
           Vxx(i, j) = v;
           Vxx(j, i) = v;
         }
       }
-#endif
     }
     return true;
   }
@@ -668,29 +1228,26 @@ class Solver {
     for (int k = 0; k < N; k++) {
       const Tangent deviation =
           Problem::difference(ws.trial_x[k], ws.plan.x[k]);
-      const Control raw(ws.plan.u[k] + alpha * Du.cwiseProduct(ws.step[k]) +
-                        ws.gain[k] * deviation);
+      Control raw;
+      if constexpr (HasScaling) {
+        raw = ws.plan.u[k] + alpha * scales.Du.cwiseProduct(ws.step[k]) +
+              ws.gain[k] * deviation;
+      } else {
+        raw = ws.plan.u[k] + alpha * ws.step[k] + ws.gain[k] * deviation;
+      }
       if (!raw.allFinite()) {
         return std::numeric_limits<T>::quiet_NaN();
       }
       const Control u = raw.cwiseMax(ws.lower[k]).cwiseMin(ws.upper[k]);
       ws.trial_u[k] = u;
       bound_stages += on_bound(k, u);
-      if constexpr (detail::HasLinearCost<Problem>::value) {
-        cost +=
-            detail::stage_cost(problem, k, ws.trial_x[k], u, trial_cost_scale);
-      } else {
-        cost += detail::stage_cost(problem, k, ws.trial_x[k], u);
-      }
+      cost += evaluate_stage_cost(problem, k, ws.trial_x[k], u);
       ws.trial_x[k + 1] = problem.step(k, ws.trial_x[k], u);
       if (!detail::finite<Problem>(ws.trial_x[k + 1])) {
         return std::numeric_limits<T>::quiet_NaN();
       }
     }
-    const T terminal = detail::terminal_cost(problem, ws.trial_x[N]);
-    if constexpr (detail::HasLinearCost<Problem>::value) {
-      trial_cost_scale += terminal;
-    }
+    const T terminal = evaluate_terminal_cost(problem, ws.trial_x[N]);
     return cost + terminal;
   }
 
@@ -702,20 +1259,36 @@ class Solver {
   bool stage_qps_finished = false;
 
  private:
+  static constexpr bool HasScaling = detail::HasStateScale<Problem>::value ||
+                                     detail::HasControlScale<Problem>::value;
+  static constexpr bool CacheStageResiduals =
+      !detail::HasCostExpansion<Problem>::value && (NR > 0);
+  static constexpr bool CacheTerminalResidual =
+      !detail::HasTerminalExpansion<Problem>::value && (NT > 0);
+
+  struct Empty {};
+  struct Scales {
+    Tangent Dx = Tangent::Ones();
+    Tangent inverse_Dx = Tangent::Ones();
+    Control Du = Control::Ones();
+    Control inverse_Du = Control::Ones();
+    /*
+    The products of the scales that normalise the Jacobians, the cost
+    expansion, and the feedback gain, made once per distinct set of scales:
+    scale_A(i, j) is inverse_Dx(i) Dx(j), scale_gain(i, j) is Du(i)
+    inverse_Dx(j), and so on.
+    */
+    MatA scale_A, scale_xx;
+    MatB scale_B;
+    Gain scale_ux, scale_gain;
+    MatU scale_uu;
+    bool ready = false;
+  };
+  using ScaleStore = typename std::conditional<HasScaling, Scales, Empty>::type;
+
   Workspace& ws;
-  Tangent Dx = Tangent::Ones();
-  Tangent inverse_Dx = Tangent::Ones();
-  Control Du = Control::Ones();
+  ScaleStore scales;
   T trial_cost_scale = T(0);
-  /*
-  The products of the scales that normalise the Jacobians and the cost
-  expansion, made once a solve: scale_A(i, j) is inverse_Dx(i) Dx(j), and so on.
-  Each normalised coefficient is the same product as before, in the same order.
-  */
-  MatA scale_A, scale_xx;
-  MatB scale_B;
-  Gain scale_ux;
-  MatU scale_uu;
 
   void raise_regularisation(const Options<T>& options) {
     const T raised = regularisation > T(0)
@@ -726,28 +1299,68 @@ class Solver {
   }
 
   void scale_products() {
-    for (int j = 0; j < NX; j++) {
-      for (int i = 0; i < NX; i++) {
-        scale_A(i, j) = inverse_Dx(i) * Dx(j);
-        scale_xx(i, j) = Dx(i) * Dx(j);
+    if constexpr (HasScaling) {
+      for (int j = 0; j < NX; j++) {
+        for (int i = 0; i < NX; i++) {
+          scales.scale_A(i, j) = scales.inverse_Dx(i) * scales.Dx(j);
+          scales.scale_xx(i, j) = scales.Dx(i) * scales.Dx(j);
+        }
+        for (int i = 0; i < NU; i++) {
+          scales.scale_ux(i, j) = scales.Du(i) * scales.Dx(j);
+          scales.scale_gain(i, j) = scales.Du(i) * scales.inverse_Dx(j);
+        }
       }
-      for (int i = 0; i < NU; i++) {
-        scale_ux(i, j) = Du(i) * Dx(j);
+      for (int j = 0; j < NU; j++) {
+        for (int i = 0; i < NX; i++) {
+          scales.scale_B(i, j) = scales.inverse_Dx(i) * scales.Du(j);
+        }
+        for (int i = 0; i < NU; i++) {
+          scales.scale_uu(i, j) = scales.Du(i) * scales.Du(j);
+        }
       }
     }
-    for (int j = 0; j < NU; j++) {
-      for (int i = 0; i < NX; i++) {
-        scale_B(i, j) = inverse_Dx(i) * Du(j);
+  }
+
+  T evaluate_stage_cost(const Problem& problem, int k, const State& x,
+                        const Control& u) {
+    if constexpr (CacheStageResiduals) {
+      typename Traits::StageResidual& r = ws.stage_residuals.trial(k);
+      problem.stage_residual(k, x, u, r);
+      T cost = T(0.5) * r.squaredNorm();
+      if constexpr (detail::HasLinearCost<Problem>::value) {
+        trial_cost_scale += cost;
+        const T linear = problem.linear_cost(k, x, u);
+        cost += linear;
+        trial_cost_scale += std::abs(linear);
       }
-      for (int i = 0; i < NU; i++) {
-        scale_uu(i, j) = Du(i) * Du(j);
+      return cost;
+    } else if constexpr (detail::HasLinearCost<Problem>::value) {
+      return detail::stage_cost(problem, k, x, u, trial_cost_scale);
+    } else {
+      return detail::stage_cost(problem, k, x, u);
+    }
+  }
+
+  T evaluate_terminal_cost(const Problem& problem, const State& x) {
+    if constexpr (CacheTerminalResidual) {
+      typename Traits::TerminalResidual& r = ws.terminal_residual.trial();
+      problem.terminal_residual(x, r);
+      const T cost = T(0.5) * r.squaredNorm();
+      if constexpr (detail::HasLinearCost<Problem>::value) {
+        trial_cost_scale += cost;
       }
+      return cost;
+    } else {
+      const T cost = detail::terminal_cost(problem, x);
+      if constexpr (detail::HasLinearCost<Problem>::value) {
+        trial_cost_scale += cost;
+      }
+      return cost;
     }
   }
 
   /* A stage's Jacobians, made in the backward pass, with Jacobians::PerStage;
      nothing with Jacobians::Stored. */
-  struct Empty {};
   struct Made {
     MatA A;
     MatB B;
@@ -775,6 +1388,11 @@ class Solver {
     }
   }
 
+  void invalidate_residuals() {
+    ws.stage_residuals.invalidate();
+    ws.terminal_residual.invalidate();
+  }
+
   /* The last backward pass's gains become the plan's. */
   void commit_gains() {
     for (int k = 0; k < N; k++) {
@@ -788,6 +1406,8 @@ class Solver {
       ws.plan.u[k] = ws.trial_u[k];
     }
     ws.plan.x[N] = ws.trial_x[N];
+    ws.stage_residuals.accept();
+    ws.terminal_residual.accept();
   }
 
   int on_bound(int k, const Control& u) const {
@@ -806,59 +1426,50 @@ class Solver {
     const Control& u = ws.plan.u[k];
     if constexpr (detail::HasCostExpansion<Problem>::value) {
       problem.cost_expansion(k, x, u, lx, lu, Lxx, Lux, Luu);
-      lx = lx.cwiseProduct(Dx);
-      lu = lu.cwiseProduct(Du);
-      /* Only the upper triangle of Lxx is the problem's to fill, and read. */
-      Lxx.template triangularView<Eigen::Upper>() = Lxx.cwiseProduct(scale_xx);
-      Lux = Lux.cwiseProduct(scale_ux);
-      Luu = Luu.cwiseProduct(scale_uu);
+      if constexpr (HasScaling) {
+        lx = lx.cwiseProduct(scales.Dx);
+        lu = lu.cwiseProduct(scales.Du);
+        /* Only the upper triangle of Lxx is the problem's to fill, and read. */
+        Lxx.template triangularView<Eigen::Upper>() =
+            Lxx.cwiseProduct(scales.scale_xx);
+        Lux = Lux.cwiseProduct(scales.scale_ux);
+        Luu.template triangularView<Eigen::Upper>() =
+            Luu.cwiseProduct(scales.scale_uu);
+      }
     } else {
-      typename Traits::StageResidual r;
+      typename Traits::StageResidual local_r;
+      if (!ws.stage_residuals.valid) {
+        problem.stage_residual(k, x, u, local_r);
+      }
+      const typename Traits::StageResidual& r =
+          ws.stage_residuals.valid ? ws.stage_residuals.plan(k) : local_r;
       typename Traits::StageJx Jx;
       typename Traits::StageJu Ju;
-      problem.stage_residual(k, x, u, r);
       problem.residual_jacobians(k, x, u, Jx, Ju);
-      for (int j = 0; j < NX; j++) {
-        Jx.col(j) *= Dx(j);
-      }
-      for (int j = 0; j < NU; j++) {
-        Ju.col(j) *= Du(j);
-      }
-#if defined(EIGEN_MCU_SMALL_GEMM) && EIGEN_MCU_SMALL_GEMM
-      lx.noalias() = Jx.transpose() * r;
-      lu.noalias() = Ju.transpose() * r;
-      Lxx.template triangularView<Eigen::Upper>() = Jx.transpose() * Jx;
-      Lux.noalias() = Ju.transpose() * Jx;
-      Luu.template triangularView<Eigen::Upper>() = Ju.transpose() * Ju;
-      for (int j = 0; j < NU; j++) {
-        for (int i = 0; i < j; i++) {
-          Luu(j, i) = Luu(i, j);
+      if constexpr (HasScaling) {
+        for (int j = 0; j < NX; j++) {
+          Jx.col(j) *= scales.Dx(j);
+        }
+        for (int j = 0; j < NU; j++) {
+          Ju.col(j) *= scales.Du(j);
         }
       }
-#else
-      for (int j = 0; j < NX; j++) {
-        lx(j) = Jx.col(j).dot(r);
-        for (int i = 0; i <= j; i++) {
-          Lxx(i, j) = Jx.col(i).dot(Jx.col(j));
-        }
-        for (int i = 0; i < NU; i++) {
-          Lux(i, j) = Ju.col(i).dot(Jx.col(j));
-        }
-      }
-      for (int j = 0; j < NU; j++) {
-        lu(j) = Ju.col(j).dot(r);
-        for (int i = 0; i <= j; i++) {
-          Luu(i, j) = Ju.col(i).dot(Ju.col(j));
-          Luu(j, i) = Luu(i, j);
-        }
-      }
-#endif
+      detail::matvec_tn<T, NR, NX, false>(Jx, r, lx);
+      detail::matvec_tn<T, NR, NU, false>(Ju, r, lu);
+      detail::matmul_syrk_upper<T, NR, NX, false, false>(Jx, Lxx);
+      detail::matmul_tn<T, NR, NU, NX, false>(Ju, Jx, Lux);
+      detail::matmul_syrk_upper<T, NR, NU, false, true>(Ju, Luu);
       if constexpr (detail::HasLinearCost<Problem>::value) {
         Tangent gx;
         Control gu;
         problem.linear_cost_gradient(k, x, u, gx, gu);
-        lx += gx.cwiseProduct(Dx);
-        lu += gu.cwiseProduct(Du);
+        if constexpr (HasScaling) {
+          lx += gx.cwiseProduct(scales.Dx);
+          lu += gu.cwiseProduct(scales.Du);
+        } else {
+          lx += gx;
+          lu += gu;
+        }
       }
     }
   }
@@ -870,38 +1481,39 @@ class Solver {
     const State& x = ws.plan.x[N];
     if constexpr (detail::HasTerminalExpansion<Problem>::value) {
       problem.terminal_expansion(x, Vx, Vxx);
-      Vx = Vx.cwiseProduct(Dx);
-      for (int j = 0; j < NX; j++) {
-        for (int i = 0; i <= j; i++) {
-          Vxx(i, j) *= Dx(i) * Dx(j);
-          Vxx(j, i) = Vxx(i, j);
+      if constexpr (HasScaling) {
+        Vx = Vx.cwiseProduct(scales.Dx);
+        for (int j = 0; j < NX; j++) {
+          Vxx(j, j) *= scales.scale_xx(j, j);
+          for (int i = 0; i < j; i++) {
+            const T v = Vxx(i, j) * scales.scale_xx(i, j);
+            Vxx(i, j) = v;
+            Vxx(j, i) = v;
+          }
+        }
+      } else {
+        for (int j = 0; j < NX; j++) {
+          for (int i = 0; i < j; i++) {
+            Vxx(j, i) = Vxx(i, j);
+          }
         }
       }
     } else if constexpr (NT > 0) {
-      typename Traits::TerminalResidual r;
+      typename Traits::TerminalResidual local_r;
+      if (!ws.terminal_residual.valid) {
+        problem.terminal_residual(x, local_r);
+      }
+      const typename Traits::TerminalResidual& r =
+          ws.terminal_residual.valid ? ws.terminal_residual.plan() : local_r;
       typename Traits::TerminalJx J;
-      problem.terminal_residual(x, r);
       problem.terminal_jacobian(x, J);
-      for (int j = 0; j < NX; j++) {
-        J.col(j) *= Dx(j);
-      }
-#if defined(EIGEN_MCU_SMALL_GEMM) && EIGEN_MCU_SMALL_GEMM
-      Vx.noalias() = J.transpose() * r;
-      Vxx.template triangularView<Eigen::Upper>() = J.transpose() * J;
-      for (int j = 0; j < NX; j++) {
-        for (int i = 0; i < j; i++) {
-          Vxx(j, i) = Vxx(i, j);
+      if constexpr (HasScaling) {
+        for (int j = 0; j < NX; j++) {
+          J.col(j) *= scales.Dx(j);
         }
       }
-#else
-      for (int j = 0; j < NX; j++) {
-        Vx(j) = J.col(j).dot(r);
-        for (int i = 0; i <= j; i++) {
-          Vxx(i, j) = J.col(i).dot(J.col(j));
-          Vxx(j, i) = Vxx(i, j);
-        }
-      }
-#endif
+      detail::matvec_tn<T, NT, NX, false>(J, r, Vx);
+      detail::matmul_syrk_upper<T, NT, NX, false, true>(J, Vxx);
     } else {
       (void)problem;
       Vx.setZero();
@@ -911,5 +1523,7 @@ class Solver {
 };
 
 }  // namespace NMPC
+
+#undef NMPC_NOINLINE
 
 #endif
