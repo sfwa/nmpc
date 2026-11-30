@@ -261,6 +261,7 @@ TYPED_TEST(InnerLoopTest, PathTableHandlesNaNAndEmptyDuration) {
   EXPECT_EQ(empty.duration(), T(0));
 
   std::vector<T> all;
+  all.reserve(10);
   for (int i = 0; i < 10; i++) {
     all.push_back(T(i));
   }
