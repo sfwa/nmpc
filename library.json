@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/platformio/platformio-core/master/platformio/assets/schema/library.json",
+  "name": "nmpc",
+  "version": "2.0.0-dev",
+  "description": "Header-only C++17 nonlinear model predictive control (box-constrained Gauss-Newton iLQR) library on Eigen for embedded systems with fixed memory, no heap allocation, and no exceptions.",
+  "keywords": [
+    "nmpc",
+    "mpc",
+    "ilqr",
+    "control",
+    "optimization",
+    "robotics",
+    "flight-control",
+    "eigen",
+    "embedded"
+  ],
+  "homepage": "https://github.com/sfwa/nmpc",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sfwa/nmpc.git"
+  },
+  "authors": [
+    {
+      "name": "Ben Dyer",
+      "url": "https://github.com/sfwa",
+      "maintainer": true
+    }
+  ],
+  "license": "MIT",
+  "frameworks": "*",
+  "platforms": "*",
+  "headers": [
+    "NMPC/Solver.h",
+    "NMPC/Problem.h",
+    "NMPC/InnerLoop.h",
+    "NMPC/Reference.h"
+  ],
+  "build": {
+    "includeDir": "include"
+  },
+  "export": {
+    "include": [
+      "include/NMPC/*",
+      "library.json",
+      "LICENSE",
+      "README.md"
+    ]
+  }
+}
