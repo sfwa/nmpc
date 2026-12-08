@@ -1,0 +1,4 @@
+name: sfwa_nmpc
+build:
+  cmake: zephyr
+  kconfig: zephyr/Kconfig

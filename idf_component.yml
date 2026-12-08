@@ -1,0 +1,44 @@
+version: "2.0.0-dev"
+description: >-
+  Header-only C++17 nonlinear model predictive control (box-constrained
+  Gauss-Newton iLQR) library on Eigen for embedded systems with fixed memory,
+  no heap allocation, and no exceptions.
+license: "MIT"
+url: "https://github.com/sfwa/nmpc"
+repository: "https://github.com/sfwa/nmpc.git"
+issues: "https://github.com/sfwa/nmpc/issues"
+maintainers:
+  - "Ben Dyer"
+tags:
+  - "nmpc"
+  - "mpc"
+  - "ilqr"
+  - "control"
+  - "optimization"
+  - "robotics"
+  - "eigen"
+  - "embedded"
+dependencies:
+  idf:
+    version: ">=5.0.0"
+  espressif/eigen:
+    version: ">=3.4.0"
+    public: true
+files:
+  exclude:
+    - ".clang-format"
+    - ".clang-tidy"
+    - ".git-blame-ignore-revs"
+    - ".github/**"
+    - "AGENTS.md"
+    - "CHANGELOG.md"
+    - "CONTRIBUTING.md"
+    - "RELEASING.md"
+    - "benchmark/**"
+    - "ccs-c66x/**"
+    - "cmake/**"
+    - "examples/**"
+    - "library.json"
+    - "patch/**"
+    - "test/**"
+    - "zephyr/**"

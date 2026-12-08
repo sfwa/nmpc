@@ -1,0 +1,13 @@
+menu "sfwa/nmpc"
+
+config NMPC_EIGEN_UNROLLING_LIMIT
+    int "EIGEN_UNROLLING_LIMIT override (-1 for Eigen default)"
+    range -1 10000
+    default -1
+    help
+      When non-negative, defines EIGEN_UNROLLING_LIMIT for targets linking
+      sfwa/nmpc (0 disables Eigen expression unrolling to reduce flash size).
+      Must match any other component using Eigen (such as sfwa/ukf). Leave at
+      -1 to keep Eigen's default (100).
+
+endmenu

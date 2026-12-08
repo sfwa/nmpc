@@ -163,18 +163,134 @@ jobs:
       - name: clang-tidy over the tests, benchmarks and examples, and the headers they include (.clang-tidy)
         run: run-clang-tidy-18 -p build -quiet -j 4 "$PWD/(test|benchmark|examples)/"
 
+  esp32:
+    name: ESP-IDF build (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    container:
+      image: espressif/idf:v5.4
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [esp32s3, esp32c6]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Pack ESP-IDF component manifest
+        if: matrix.target == 'esp32s3'
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          compote component pack --name nmpc --dest-dir /tmp/compote-dist
+
+      - name: Build ESP-IDF smoke application
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory '*'
+          . "$IDF_PATH/export.sh"
+          app_dir=/tmp/esp32-smoke
+          rm -rf "$app_dir"
+          mkdir -p "$app_dir/main"
+          cat > "$app_dir/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+          project(nmpc_esp32_smoke)
+          EOF
+          cat > "$app_dir/main/CMakeLists.txt" <<'EOF'
+          idf_component_register(SRCS "main.cpp" INCLUDE_DIRS ".")
+          EOF
+          cat > "$app_dir/main/idf_component.yml" <<EOF
+          dependencies:
+            sfwa/nmpc:
+              override_path: "${GITHUB_WORKSPACE}"
+          EOF
+          cat > "$app_dir/main/main.cpp" <<'EOF'
+          #define EIGEN_NO_MALLOC
+          #include <cstdio>
+          #include "NMPC/Solver.h"
+
+          template <class T>
+          struct SmokeProblem {
+              using Scalar = T;
+              enum { NX = 2, NU = 1, NR = 2, NT = 2, Stages = 5 };
+              using State = Eigen::Matrix<T, 2, 1>;
+              using Control = Eigen::Matrix<T, 1, 1>;
+              static State retract(const State& x, const State& dx) { return x + dx; }
+              static State difference(const State& x, const State& y) { return x - y; }
+              State step(int, const State& x, const Control& u) const {
+                  return State(x(0) + T(0.1) * x(1), x(1) + T(0.1) * u(0));
+              }
+              template <class A, class B>
+              void step_jacobian(int, const State&, const Control&, A& a, B& b) const {
+                  a << T(1), T(0.1), T(0), T(1);
+                  b << T(0), T(0.1);
+              }
+              template <class R>
+              void stage_residual(int, const State& x, const Control& u, R& r) const {
+                  r << x(0), T(0.1) * u(0);
+              }
+              template <class JX, class JU>
+              void residual_jacobians(int, const State&, const Control&, JX& jx, JU& ju) const {
+                  jx << T(1), T(0), T(0), T(0);
+                  ju << T(0), T(0.1);
+              }
+              template <class R>
+              void terminal_residual(const State& x, R& r) const {
+                  r = x;
+              }
+              template <class JX>
+              void terminal_jacobian(const State&, JX& jx) const {
+                  jx = JX::Identity();
+              }
+              void control_bounds(int, Control& lo, Control& hi) const {
+                  lo(0) = T(-1);
+                  hi(0) = T(1);
+              }
+          };
+
+          extern "C" void app_main(void) {
+              using Problem = SmokeProblem<float>;
+              using Solver = NMPC::Solver<Problem>;
+              static Solver::Workspace workspace;
+              Solver solver(workspace);
+              Problem problem;
+              NMPC::Options<float> options;
+              solver.reset(Problem::State(1.0f, 0.0f), Problem::Control::Zero());
+              const auto result = solver.solve(problem, Problem::State(1.0f, 0.0f), options);
+              std::printf("nmpc usable=%d u0=%.3f\n", result.usable() ? 1 : 0,
+                          static_cast<double>(solver.policy().u[0](0)));
+          }
+          EOF
+          cd "$app_dir"
+          idf.py set-target "${{ matrix.target }}"
+          idf.py build
+
   version:
-    name: Version header, CMake package and release tag agree
+    name: Version header, CMake package, registry manifests and release tag agree
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
-      - name: Read the version as CMake does, and check a release tag against it
+      - name: Read the version as CMake does, and check registry manifests and release tag against it
         run: |
           cmake -S . -B build -DNMPC_BUILD_TESTS=OFF -DNMPC_BUILD_BENCHMARKS=OFF -DNMPC_BUILD_EXAMPLES=OFF
           version=$(sed -n 's/^#define NMPC_VERSION_STRING "\(.*\)"$/\1/p' include/NMPC/Version.h)
           echo "Version header: $version"
+          python3 - "$version" <<'PY'
+          import json, re, sys
+          expected = sys.argv[1]
+          with open("library.json", encoding="utf-8") as f:
+              pio = json.load(f)
+          if pio.get("version") != expected:
+              sys.exit(f"library.json version {pio.get('version')!r} != {expected!r}")
+          with open("idf_component.yml", encoding="utf-8") as f:
+              text = f.read()
+          m = re.search(r'^version:\s*"?([^"\s]+)"?\s*$', text, re.MULTILINE)
+          if not m or m.group(1) != expected:
+              sys.exit(f"idf_component.yml version {m.group(1) if m else None!r} != {expected!r}")
+          PY
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
               echo "::error::Tag ${GITHUB_REF_NAME} does not match NMPC_VERSION_STRING ${version}"

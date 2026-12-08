@@ -1,0 +1,20 @@
+menuconfig SFWA_NMPC
+    bool "sfwa/nmpc C++17 nonlinear model predictive control library"
+    depends on CPP && STD_CPP17
+    help
+      Enable the header-only sfwa/nmpc C++17 box-constrained Gauss-Newton iLQR
+      library. Requires Eigen 3.3 or newer (e.g. Eigen 3.4, Eigen 5, or
+      sfwa/eigen-mcu) on the include path.
+
+if SFWA_NMPC
+
+config SFWA_NMPC_EIGEN_UNROLLING_LIMIT
+    int "EIGEN_UNROLLING_LIMIT override (-1 for Eigen default)"
+    range -1 10000
+    default -1
+    help
+      When non-negative, defines EIGEN_UNROLLING_LIMIT globally (0 disables
+      Eigen expression unrolling to reduce flash usage). Must agree with any
+      other module using Eigen (such as sfwa/ukf).
+
+endif # SFWA_NMPC

@@ -25,6 +25,38 @@ may live on a manifold, such as one with a quaternion.
 Every type is a template on its scalar `T`, so one program can hold solvers in
 `float` and in `double`. NMPC never defines `real_t`, which belongs to UKF.
 
+## Integration
+
+**CMake `FetchContent`** (or [`CPM.cmake`](https://github.com/cpm-cmake/CPM.cmake): `CPMAddPackage("gh:sfwa/nmpc@2.0.0")`):
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(nmpc GIT_REPOSITORY https://github.com/sfwa/nmpc.git GIT_TAG v2.0.0)
+FetchContent_MakeAvailable(nmpc)
+target_link_libraries(my_controller PRIVATE nmpc::nmpc)
+```
+
+**ESP-IDF** (`idf_component.yml` / `Kconfig` included; pulls `espressif/eigen` automatically):
+
+```sh
+idf.py add-dependency "sfwa/nmpc"
+```
+
+**PlatformIO** (`library.json` included; pair with Eigen 3.3+ such as `sfwa/eigen-mcu` or `hideakitai/ArduinoEigen`):
+
+```ini
+lib_deps = sfwa/nmpc
+build_flags = -std=gnu++17 -DEIGEN_NO_MALLOC
+```
+
+**Zephyr** (`zephyr/module.yml` + `Kconfig` included — add to `west.yml` alongside Eigen and enable `CONFIG_SFWA_NMPC=y`):
+
+```yaml
+- name: sfwa_nmpc
+  url: https://github.com/sfwa/nmpc.git
+  revision: v2.0.0
+```
+
 ## Releases
 
 [![Latest release](https://img.shields.io/github/v/release/sfwa/nmpc?include_prereleases&sort=semver)](https://github.com/sfwa/nmpc/releases)
