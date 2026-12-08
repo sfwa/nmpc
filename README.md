@@ -31,10 +31,14 @@ Every type is a template on its scalar `T`, so one program can hold solvers in
 
 NMPC uses [Semantic Versioning](https://semver.org), with the same release
 process as UKF. Its version numbers start at 2, since the earlier
-implementation (tag `legacy`) counts as version 1. The first release will be
-`2.0.0`, after a release candidate `2.0.0-rc.1`; until then master is the
-only version. Use the [latest release](https://github.com/sfwa/nmpc/releases/latest)
-and [pin it by its tag](RELEASING.md#using-a-release).
+implementation (tag `legacy`) counts as version 1. This is `2.0.0-rc.1`, the
+first candidate for the first release of version 2, `2.0.0`. A candidate is
+for trying against your own project before the release: pin it by its tag,
+`v2.0.0-rc.1`, and report anything that breaks. Blockers found are fixed in a
+further candidate, and `2.0.0` is made from the last candidate without one
+([the path to 2.0.0](RELEASING.md#the-path-to-200)). Once there is a release,
+use the [latest release](https://github.com/sfwa/nmpc/releases/latest) and
+[pin it by its tag](RELEASING.md#using-a-release).
 
 - [RELEASING.md](RELEASING.md): the compatibility contract (which interfaces,
   conventions, build options and configurations a release supports, and
