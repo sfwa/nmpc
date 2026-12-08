@@ -1,6 +1,6 @@
 menuconfig SFWA_NMPC
     bool "sfwa/nmpc C++17 nonlinear model predictive control library"
-    depends on CPP && STD_CPP17
+    depends on CPP && STD_CPP_VERSION >= 201703
     help
       Enable the header-only sfwa/nmpc C++17 box-constrained Gauss-Newton iLQR
       library. Requires Eigen 3.3 or newer (e.g. Eigen 3.4, Eigen 5, or
