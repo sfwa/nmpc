@@ -1,0 +1,96 @@
+cff-version: 1.2.0
+type: software
+message: "If you use this software, please cite it using the metadata from this file."
+title: "NMPC"
+version: "2.0.0-dev"
+abstract: >-
+  Header-only C++17 nonlinear model predictive control library on Eigen for
+  embedded systems, providing a box-constrained Gauss-Newton iLQR solver for
+  real-time iteration and inner-loop INDI control building blocks with fixed
+  memory, no heap allocation, and no C++ exceptions.
+authors:
+  - family-names: "Dyer"
+    given-names: "Daniel"
+  - family-names: "Dyer"
+    given-names: "Ben"
+repository-code: "https://github.com/sfwa/nmpc"
+url: "https://github.com/sfwa/nmpc"
+license: MIT
+keywords:
+  - nonlinear-model-predictive-control
+  - nmpc
+  - mpc
+  - ilqr
+  - optimal-control
+  - real-time-iteration
+  - indi
+  - flight-control
+  - eigen
+  - embedded
+  - cpp17
+references:
+  - type: conference-paper
+    title: "Iterative Linear Quadratic Regulator Design for Nonlinear Biological Movement Systems"
+    authors:
+      - family-names: "Li"
+        given-names: "Weiwei"
+      - family-names: "Todorov"
+        given-names: "Emo"
+    collection-title: "Proceedings of the First International Conference on Informatics in Control, Automation and Robotics (ICINCO)"
+    start: 222
+    end: 229
+    year: 2004
+    doi: "10.5220/0001143902220229"
+  - type: conference-paper
+    title: "Control-limited differential dynamic programming"
+    authors:
+      - family-names: "Tassa"
+        given-names: "Yuval"
+      - family-names: "Mansard"
+        given-names: "Nicolas"
+      - family-names: "Todorov"
+        given-names: "Emo"
+    collection-title: "2014 IEEE International Conference on Robotics and Automation (ICRA)"
+    start: 1168
+    end: 1175
+    year: 2014
+    doi: "10.1109/ICRA.2014.6907001"
+  - type: article
+    title: "Real-time optimization and nonlinear model predictive control of processes governed by differential-algebraic equations"
+    authors:
+      - family-names: "Diehl"
+        given-names: "Moritz"
+      - family-names: "Bock"
+        given-names: "Hans Georg"
+      - family-names: "Schlöder"
+        given-names: "Johannes P."
+      - family-names: "Findeisen"
+        given-names: "Rolf"
+      - family-names: "Nagy"
+        given-names: "Zoltan"
+      - family-names: "Allgöwer"
+        given-names: "Frank"
+    journal: "Journal of Process Control"
+    volume: 12
+    issue: 4
+    start: 577
+    end: 585
+    year: 2002
+    doi: "10.1016/S0959-1524(01)00023-3"
+  - type: article
+    title: "Adaptive Incremental Nonlinear Dynamic Inversion for Attitude Control of Micro Air Vehicles"
+    authors:
+      - family-names: "Smeur"
+        given-names: "Ewoud J. J."
+      - family-names: "Chu"
+        given-names: "Qiping"
+      - family-names: "Croon"
+        given-names: "Guido C. H. E."
+        name-particle: "de"
+    journal: "Journal of Guidance, Control, and Dynamics"
+    volume: 39
+    issue: 3
+    start: 450
+    end: 461
+    year: 2016
+    doi: "10.2514/1.G001490"
